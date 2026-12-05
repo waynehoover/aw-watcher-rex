@@ -18,7 +18,7 @@ function seconds(name: string, fallback: number): number {
   const raw = env[name];
   if (raw === undefined || raw === "") return fallback;
   const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) throw new Error(`${name} must be a positive number of seconds, got "${raw}"`);
+  if (!Number.isFinite(n) || n <= 0) throw new Error(`${name} must be a positive number, got "${raw}"`);
   return n;
 }
 const pollSeconds = seconds("AW_REX_POLL", 5);
@@ -54,11 +54,12 @@ export const PROGRAMS: [RegExp, string][] = [
   [/^n?vim?$/, "Vim"],
 ];
 
-export function classify(name?: string | null, argv0?: string | null): string {
-  const clean = (s?: string | null) => (s ? basename(s).toLowerCase().replace(/\.exe$/, "") : "");
-  for (const candidate of [clean(name), clean(argv0)]) {
-    for (const [re, program] of PROGRAMS) if (candidate && re.test(candidate)) return program;
-  }
+// More names to try (such as the script an interpreter runs) come after argv0. The table
+// is the outer loop, so an agent run by node or python is the agent, not the interpreter.
+export function classify(name?: string | null, argv0?: string | null, ...more: string[]): string {
+  const clean = (s?: string | null) => (s ? basename(s).toLowerCase().replace(/\.(exe|js|mjs|cjs|py)$/, "") : "");
+  const candidates = [name, argv0, ...more].map(clean).filter(Boolean);
+  for (const [re, program] of PROGRAMS) if (candidates.some((c) => re.test(c))) return program;
   return name ?? "";
 }
 
@@ -80,15 +81,18 @@ export function paneAgent(records: any[] | null | undefined, program: string, bu
   const best = (rs: any[]) => [...rs].sort((a, b) => rank(a.state) - rank(b.state))[0];
   const reported = (records ?? []).filter(app);
   const prog = program.toLowerCase();
-  // Reports from the agent in front ("claude-code" for Claude) count; others are leftovers.
-  const mine = prog ? reported.filter((r) => app(r).startsWith(prog)) : [];
+  // Reports from the agent in front count: "claude-code" for Claude, not "codex" for "code".
+  const ours = (a: string) => { const l = a.toLowerCase(); return l === prog || (l.startsWith(prog) && /^[-_. ]/.test(l.slice(prog.length))); };
+  const mine = prog ? reported.filter((r) => ours(app(r))) : [];
   if (mine.length) { const r = best(mine); return { agent: app(r), state: r.state || "unknown" }; }
-  // A known agent in front that reports nothing: working while it uses CPU.
+  // A known agent in front that reports nothing (or left another agent's report): working while it uses CPU.
   if (AGENTS.has(program)) return { agent: prog, state: busy ? "working" : "idle" };
-  // A status record outlives its agent: with no reporting agent in front, it has exited,
-  // whatever its last report said (even "working").
-  if (reported.length) return { agent: app(best(reported)), state: "exited" };
-  return null;
+  if (!reported.length) return null;
+  // A status record outlives its agent. With a shell (or nothing) in front, the agent has
+  // exited, whatever its last report said. With another program in front, it is an agent
+  // this watcher does not know by name (such as one run by node), and its report stands.
+  const r = best(reported);
+  return { agent: app(r), state: program && program !== "Shell" ? r.state || "unknown" : "exited" };
 }
 
 // The tab's state is its busiest agent pane's.
@@ -222,26 +226,43 @@ export async function poll(forceSession?: string): Promise<{ data?: Activity; sk
 
 export type Space = { session: string; window: string; window_id: string; agent: string; state: string; cwd: string; project: string };
 
-// CPU seconds each agent process had used at the previous pass, to tell working from idle.
-const cpuSeen = new Map<number, { cpu: number; at: number }>();
+// The process table, read once per pass: command lines tell agents run by an
+// interpreter (node .../codex.js), and CPU time of a process and its children tells
+// working from idle for agents that report nothing.
+type Proc = { ppid: number; cpu: number; command: string };
 function cpuSeconds(t: string): number {
   return t.split(":").reduce((sum, part) => sum * 60 + Number(part), 0); // ps prints [[H:]M]M:SS.ss
 }
-async function busyPids(pids: number[]): Promise<Set<number>> {
-  const busy = new Set<number>();
-  if (!pids.length) return busy;
-  const now = Date.now();
-  const proc = Bun.spawn(["ps", "-o", "pid=,time=", "-p", pids.join(",")], { stdout: "pipe", timeout: TIMEOUT_MS });
-  const out = await new Response(proc.stdout).text();
-  for (const line of out.trim().split("\n")) {
-    const [pid, time] = line.trim().split(/\s+/);
-    if (!pid || !time) continue;
-    const cpu = cpuSeconds(time), prev = cpuSeen.get(Number(pid));
-    if (prev && now > prev.at && ((cpu - prev.cpu) * 1000) / (now - prev.at) * 100 >= busyCpu) busy.add(Number(pid));
-    cpuSeen.set(Number(pid), { cpu, at: now });
+async function processTable(): Promise<Map<number, Proc>> {
+  const proc = Bun.spawn(["ps", "-A", "-o", "pid=,ppid=,time=,command="], { stdout: "pipe", timeout: TIMEOUT_MS });
+  const table = new Map<number, Proc>();
+  for (const line of (await new Response(proc.stdout).text()).split("\n")) {
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
+    if (m) table.set(Number(m[1]), { ppid: Number(m[2]), cpu: cpuSeconds(m[3]), command: m[4] });
   }
-  for (const pid of cpuSeen.keys()) if (!pids.includes(pid)) cpuSeen.delete(pid);
-  return busy;
+  return table;
+}
+// The first few words of a command line that are not options, for classify().
+const commandWords = (command = "") => command.split(/\s+/).filter((w) => w && !w.startsWith("-")).slice(0, 3);
+// CPU seconds of a process and all its descendants (an agent's tools, or the native
+// binary a launcher script starts).
+function treeCpu(table: Map<number, Proc>, pid: number): number {
+  let total = 0;
+  const kids = new Map<number, number[]>();
+  for (const [p, { ppid }] of table) kids.set(ppid, [...(kids.get(ppid) ?? []), p]);
+  for (const stack = [pid]; stack.length;) {
+    const p = stack.pop()!;
+    total += table.get(p)?.cpu ?? 0;
+    stack.push(...(kids.get(p) ?? []));
+  }
+  return total;
+}
+// Tree CPU of each agent process at the previous pass. Entries go only when the process does.
+const cpuSeen = new Map<number, { cpu: number; at: number }>();
+function busySince(table: Map<number, Proc>, pid: number, now: number): boolean {
+  const cpu = treeCpu(table, pid), prev = cpuSeen.get(pid);
+  cpuSeen.set(pid, { cpu, at: now });
+  return !!prev && now > prev.at && ((cpu - prev.cpu) * 1000) / (now - prev.at) * 100 >= busyCpu;
 }
 
 // Every tab on the local Rex server that runs an agent, focused or not. unsure holds
@@ -252,7 +273,7 @@ export async function spaces(): Promise<{ current: Map<string, { data: Space; se
   const unsure = new Set<string>();
   const { sessions } = (await rex("session", "list", "--json")) as { sessions: Session[] };
   // First read every agent pane, then sample CPU once for those that report no status.
-  const tabs: { s: Session; w: any; panes: { records: any; program: string; pid?: number; cwd: string }[] }[] = [];
+  const tabs: { s: Session; w: any; panes: { records: any; fg: any; cwd: string }[] }[] = [];
   await Promise.all(sessions.map(async (s) => {
     let view: any;
     try {
@@ -270,7 +291,7 @@ export async function spaces(): Promise<{ current: Map<string, { data: Space; se
             JSON.stringify({ session_id: s.session_id, block_id: b.block_id, method }));
           const [status, proc] = await Promise.all([call("program_status"), call("process")]);
           const fg = proc?.foreground ?? proc?.child;
-          return { records: status?.records, program: classify(fg?.name, fg?.argv0), pid: fg?.pid, cwd: fg?.cwd ?? "" };
+          return { records: status?.records, fg, cwd: fg?.cwd ?? "" };
         }));
         tabs.push({ s, w, panes });
       } catch {
@@ -278,11 +299,17 @@ export async function spaces(): Promise<{ current: Map<string, { data: Space; se
       }
     }));
   }));
-  // One ps call for every agent process; only agents without a status report use the result.
-  const busy = await busyPids(tabs.flatMap((t) => t.panes).filter((p) => AGENTS.has(p.program) && p.pid).map((p) => p.pid!));
+  const table = await processTable();
+  const now = Date.now();
+  for (const pid of cpuSeen.keys()) if (!table.has(pid)) cpuSeen.delete(pid);
   for (const { s, w, panes } of tabs) {
     const agentPanes = panes
-      .map((p) => { const a = paneAgent(p.records, p.program, p.pid ? busy.has(p.pid) : false); return a && { ...a, cwd: p.cwd }; })
+      .map((p) => {
+        const pid = p.fg?.pid;
+        const program = classify(p.fg?.name, p.fg?.argv0, ...commandWords(table.get(pid)?.command));
+        const a = paneAgent(p.records, program, AGENTS.has(program) && pid ? busySince(table, pid, now) : false);
+        return a && { ...a, cwd: p.cwd };
+      })
       .filter(Boolean) as { agent: string; state: string; cwd: string }[];
     const state = spaceState(agentPanes);
     if (!state) continue;
@@ -296,22 +323,18 @@ export async function spaces(): Promise<{ current: Map<string, { data: Space; se
 }
 
 // One writer per spaces bucket: two watchers would each record every tab, doubling
-// the totals. The lock file is created atomically; one left by a process that is
-// gone, or that is not aw-watcher-rex (its pid was reused), is taken over.
+// the totals. The lock is a localhost port derived from the bucket name, held by the
+// kernel: taking it is atomic, and it is released whenever the process ends, however.
 function takeLock(): (() => void) | null {
-  const path = `/tmp/aw-watcher-rex-${process.getuid?.() ?? 0}-${SPACES_BUCKET.replace(/[^\w.-]/g, "_")}.pid`;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      writeFileSync(path, String(process.pid), { flag: "wx" });
-      return () => { try { if (readFileSync(path, "utf8") === String(process.pid)) unlinkSync(path); } catch {} };
-    } catch {
-      const pid = Number((() => { try { return readFileSync(path, "utf8"); } catch { return ""; } })());
-      const holder = pid ? Bun.spawnSync(["ps", "-o", "command=", "-p", String(pid)]).stdout.toString() : "";
-      if (holder.includes("aw-watcher-rex")) return null;
-      try { unlinkSync(path); } catch {}
-    }
+  let h = 0;
+  for (const c of SPACES_BUCKET) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  const port = 40000 + (h % 20000);
+  try {
+    const server = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } });
+    return () => server.stop(true);
+  } catch {
+    return null;
   }
-  return null;
 }
 
 // Many tabs are open at once, which heartbeats (one running event per bucket) cannot
@@ -367,8 +390,10 @@ async function spacesLoop(dry: boolean, note: (msg: string) => void, release: ()
   let bucketReady = false;
   const open = new Map<string, Segment>();
   const queue: Finished[] = [];
+  // Field by field: servers may return the data's keys in another order.
   const same = (a: any, b: Finished) => Date.parse(a.timestamp) === b.start && Math.abs(a.duration * 1000 - (b.end - b.start)) < 1 &&
-    JSON.stringify(a.data) === JSON.stringify(b.data);
+    Object.keys(b.data).length === Object.keys(a.data ?? {}).length &&
+    Object.entries(b.data).every(([k, v]) => a.data?.[k] === v);
   const flush = async () => {
     if (!queue.length) return;
     if (!bucketReady) {
@@ -393,12 +418,14 @@ async function spacesLoop(dry: boolean, note: (msg: string) => void, release: ()
 
   let stopping = false;
   let pass: Promise<void> = Promise.resolve();
+  let writing: Promise<void> | null = null;
   // On stop (launchd, Ctrl-C, a closed terminal): let the pass in progress finish,
   // then write what each tab has so far, once.
   const stop = async () => {
     if (stopping) return;
     stopping = true;
     await pass;
+    await writing;
     for (const e of open.values()) if (e.seen > e.start) queue.push({ start: e.start, end: e.seen, data: e.data });
     let code = 0;
     try { await flush(); } catch (err) {
@@ -423,15 +450,14 @@ async function spacesLoop(dry: boolean, note: (msg: string) => void, release: ()
         if (scan) console.log(JSON.stringify({ timestamp: new Date(now).toISOString(), bucket: SPACES_BUCKET, spaces: [...scan.current.values()].map((c) => c.data) }));
         return;
       }
-      if (stopping) return;
+      // Applied even when stopping: the scan finished, and stop() writes the result.
       queue.push(...advance(open, scan, now, spacesPoll * 3000));
-      try {
-        await flush();
-        if (scan) note("");
-      } catch (err) {
+      if (scan) note("");
+      // Writing runs beside the scans, so slow writes never delay the next look at Rex.
+      if (!stopping && !writing) writing = flush().catch((err) => {
         note(`spaces: ${(err as Error).message}`);
         bucketReady = false;
-      }
+      }).finally(() => { writing = null; });
     })();
     await pass;
     if (!stopping) await Bun.sleep(Math.max(0, spacesPoll * 1000 - (Date.now() - now)));

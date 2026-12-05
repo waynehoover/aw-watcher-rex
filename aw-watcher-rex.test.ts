@@ -15,6 +15,9 @@ test("classify maps process names to programs", () => {
   expect(classify("-bash")).toBe("Shell");
   expect(classify("fish")).toBe("Shell");
   expect(classify("node", "/opt/tools/bin/codex")).toBe("Codex");
+  // An agent run by an interpreter, found from its command line.
+  expect(classify("node", "node", "node", "/usr/lib/node_modules/@openai/codex/bin/codex.js")).toBe("Codex");
+  expect(classify("python3.12", "/opt/homebrew/bin/aider")).toBe("Aider");
   expect(classify("htop")).toBe("htop");
   expect(classify("gemini")).toBe("Gemini");
   expect(classify("opencode")).toBe("OpenCode");
@@ -63,8 +66,12 @@ test("paneAgent reads Rex status records, checked against the program in front",
   expect(paneAgent([{ state: "working", effective_app: "", app: "claude-code" }], "Claude")).toEqual({ agent: "claude-code", state: "working" });
   // A leftover report from another agent does not hide the one in front.
   expect(paneAgent([rec("working", "codex"), rec("blocked")], "Claude")).toEqual({ agent: "claude-code", state: "blocked" });
-  // An agent outside the table that reports its own status.
-  expect(paneAgent([rec("working", "opencode")], "opencode")).toEqual({ agent: "opencode", state: "working" });
+  // An agent outside the table that reports its own status, run by any program but a shell.
+  expect(paneAgent([rec("working", "my-agent")], "node")).toEqual({ agent: "my-agent", state: "working" });
+  expect(paneAgent([rec("working", "OpenCode")], "OpenCode")).toEqual({ agent: "OpenCode", state: "working" });
+  // "code" is not "codex": a leftover report does not count for a different program.
+  expect(paneAgent([rec("working", "codex")], "Shell")).toEqual({ agent: "codex", state: "exited" });
+  expect(paneAgent([rec("working", "goose")], "")).toEqual({ agent: "goose", state: "exited" });
 });
 
 test("spaceState takes the busiest pane and lists every agent", () => {

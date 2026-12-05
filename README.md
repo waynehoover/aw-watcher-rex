@@ -22,7 +22,8 @@ Rex has no API that says which session the app is showing, which is why the watc
 Coding agents often work in tabs you never look at. So every 30 seconds the watcher also goes through every tab in every session on the local Rex server, focused or not, and records each tab that runs an agent to a second bucket, `aw-watcher-rex-spaces_<hostname>`. It works with any agent:
 
 - **Agents that report their status to Rex** (Claude Code does, as `working`, `blocked` on you, `idle` or `done`) are recorded with that status, whatever their name.
-- **Known agents that report nothing**: Codex, Gemini, OpenCode, Aider, Goose, Copilot, Amp, Cursor, Crush and Qwen, found by their process name (the `AGENTS` list in the code). They count as `working` while their process uses CPU (at least 2.5% of one core over a pass, set with `AW_REX_BUSY_CPU`) and `idle` otherwise. A working agent streams output and animates its spinner; an idle one waiting for you uses next to none.
+- **Known agents that report nothing**: Codex, Gemini, OpenCode, Aider, Goose, Copilot, Amp, Cursor, Crush and Qwen, found by their process name or command line (the `AGENTS` list in the code). They count as `working` while their process and its children use CPU (at least 2.5% of one core over a pass, set with `AW_REX_BUSY_CPU`) and `idle` otherwise. A working agent streams output, runs tools and animates its spinner; an idle one waiting for you uses next to none.
+- **Any other program that reports its status to Rex** counts too, under the name it reports.
 
 A tab's state is its busiest agent pane's. The time a tab spends in each state gives two numbers per tab:
 
@@ -31,7 +32,7 @@ A tab's state is its busiest agent pane's. The time a tab spends in each state g
 
 These are wall-clock times, not intersected with AFK, since agents work while you are away.
 
-Many tabs are open at once, which ActivityWatch heartbeats (one running event per bucket) cannot record, so the watcher keeps each tab's current stretch in memory and writes it as a finished event when the tab's state, label or directory changes, when the tab closes, when the watcher stops (SIGTERM, SIGINT or SIGHUP), and every 10 minutes while nothing changes. So an unchanged tab open for 25 minutes is three events: 10, 10 and 5 minutes. Recent time shows up in ActivityWatch up to 10 minutes late, and a crash loses up to that much. Writes that fail are kept and retried, so an ActivityWatch outage delays them without losing time. Only one watcher can write to a bucket at a time, so a second copy refuses to start rather than double the totals. Turn agent spaces off with `--no-spaces`.
+Many tabs are open at once, which ActivityWatch heartbeats (one running event per bucket) cannot record, so the watcher keeps each tab's current stretch in memory and writes it as a finished event when the tab's state, label or directory changes, when the tab closes, when the watcher stops (SIGTERM, SIGINT or SIGHUP), and every 10 minutes while nothing changes. So an unchanged tab open for 25 minutes is three events: 10, 10 and 5 minutes. Recent time shows up in ActivityWatch up to 10 minutes late, and a crash loses up to that much. Writes that fail are kept and retried, so an ActivityWatch outage delays them without losing time. Only one watcher can write to a bucket at a time (it holds a localhost port derived from the bucket name), so a second copy refuses to start rather than double the totals. Turn agent spaces off with `--no-spaces`.
 
 ## Requirements
 
@@ -131,12 +132,13 @@ The `program` field comes from the foreground process name through the `PROGRAMS
 | --- | --- |
 | `claude`, `claude.exe` | Claude |
 | `codex` | Codex |
+| `gemini`, `opencode`, `aider`, `goose`, `copilot`, `amp`, `cursor-agent`, `crush`, `qwen` | Gemini, OpenCode, Aider, Goose, Copilot, Amp, Cursor, Crush, Qwen |
 | `python`, `python3.x`, `ipython`, `bpython` | Python |
 | `zsh`, `bash`, `fish`, `sh`, `nu`, ... | Shell |
 | `vim`, `nvim`, `vi` | Vim |
 | anything else | the process name |
 
-Add a row to map another tool.
+For agent spaces the watcher also reads the first words of each agent pane's command line, so an agent started by an interpreter (`node .../codex.js`, `python -m aider`) is still recognised; the agent rows win over the interpreter ones. Add a row to map another tool.
 
 ## Data
 
@@ -213,7 +215,7 @@ bun test
 - With several Rex windows open, the session comes from the focused window's title, so it follows whichever one is in front.
 - If a title fits several sessions (labels containing ` - `, or two sessions with the same label) and the active tab labels do not settle it, that poll records nothing.
 - Agent spaces look at every tab every 30 seconds, so open and working time are accurate to about that, and a stretch shorter than that may not be recorded.
-- An agent only counts as `working` while it runs in front in its pane. For agents that do not report status, working is inferred from CPU use, so a long wait on a slow model reply with no spinner may count as idle, and a new agent counts as idle for its first pass. An agent missing from the `AGENTS` list that reports nothing is not tracked; add it to the list.
+- An agent only counts as `working` while it runs in front in its pane. For agents that do not report status, working is inferred from CPU use, so a long wait on a slow model reply with no spinner may count as idle, and a new agent counts as idle for its first pass (so `--once` always shows such agents as idle). CPU use is measured over the pass before each look, so CPU-based working time can be shifted by up to one pass. An agent missing from the `AGENTS` list that reports nothing is not tracked; add it to the list.
 - Only sessions on the local Rex server are tracked. A session on a remote host (`rex -S HOST`) is not recorded.
 
 ## License
