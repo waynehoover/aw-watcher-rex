@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { classify, project, sessionsFromTitle } from "./aw-watcher-rex";
+import { classify, paneAgent, project, sessionsFromTitle, spaceState } from "./aw-watcher-rex";
 
 test("classify maps process names to programs", () => {
   expect(classify("claude.exe")).toBe("Claude");
@@ -44,4 +44,19 @@ test("project is the git root name, else the cwd name", () => {
   expect(project(join(repo, "src", "lib"))).toBe("myrepo");
   expect(project(root)).toBe(root.split("/").pop());
   expect(project("")).toBe("");
+});
+
+test("paneAgent reads Rex status records, else the foreground program", () => {
+  const rec = (state: string, app = "claude-code") => ({ state, app, effective_app: app });
+  expect(paneAgent([rec("done"), rec("working")], "Shell")).toEqual({ agent: "claude-code", state: "working" });
+  expect(paneAgent([rec("blocked")], "Claude")).toEqual({ agent: "claude-code", state: "blocked" });
+  expect(paneAgent([], "Codex")).toEqual({ agent: "codex", state: "running" });
+  expect(paneAgent(null, "Shell")).toBeNull();
+  expect(paneAgent([{ state: "working" }], "Shell")).toBeNull();
+});
+
+test("spaceState takes the busiest pane and lists every agent", () => {
+  expect(spaceState([])).toBeNull();
+  expect(spaceState([{ agent: "claude-code", state: "done" }, { agent: "codex", state: "working" }]))
+    .toEqual({ agent: "claude-code,codex", state: "working" });
 });

@@ -32,6 +32,9 @@ export const config = {
 };
 const BUCKET = env.AW_REX_BUCKET ?? `aw-watcher-rex_${config.hostname}`;
 const EVENT_TYPE = "app.terminal.activity";
+const SPACES_BUCKET = env.AW_REX_SPACES_BUCKET ?? `aw-watcher-rex-spaces_${config.hostname}`;
+const SPACES_TYPE = "app.terminal.agent";
+const spacesPoll = seconds("AW_REX_SPACES_POLL", 30);
 
 // Process name (lowercased, without ".exe") to program. First match wins; add rows here.
 export const PROGRAMS: [RegExp, string][] = [
@@ -48,6 +51,31 @@ export function classify(name?: string | null, argv0?: string | null): string {
     for (const [re, program] of PROGRAMS) if (candidate && re.test(candidate)) return program;
   }
   return name ?? "";
+}
+
+// Programs that count as agents when a pane reports no status of its own.
+export const AGENTS = new Set(["Claude", "Codex"]);
+// Most telling first: a tab with one pane working and one done is working.
+const STATE_ORDER = ["working", "blocked", "error", "done"];
+const rank = (state: string) => { const i = STATE_ORDER.indexOf(state); return i < 0 ? STATE_ORDER.length : i; };
+
+// What a pane's agent is doing, from Rex's program_status records (agents such as
+// Claude Code report working, blocked or done) and its foreground program.
+// null when the pane runs no agent.
+export function paneAgent(records: any[] | null | undefined, program: string): { agent: string; state: string } | null {
+  const reported = (records ?? []).filter((r) => r?.app || r?.effective_app);
+  if (reported.length) {
+    const r = reported.sort((a, b) => rank(a.state) - rank(b.state))[0];
+    return { agent: r.effective_app ?? r.app, state: r.state ?? "unknown" };
+  }
+  return AGENTS.has(program) ? { agent: program.toLowerCase(), state: "running" } : null;
+}
+
+// The tab's state is its busiest agent pane's.
+export function spaceState(panes: { agent: string; state: string }[]): { agent: string; state: string } | null {
+  if (!panes.length) return null;
+  const top = [...panes].sort((a, b) => rank(a.state) - rank(b.state))[0];
+  return { agent: [...new Set(panes.map((p) => p.agent))].sort().join(","), state: top.state };
 }
 
 type Session = { session_id: string; label: string };
@@ -172,16 +200,98 @@ export async function poll(forceSession?: string): Promise<{ data?: Activity; sk
   };
 }
 
+export type Space = { session: string; window: string; agent: string; state: string; cwd: string; project: string };
+
+// Every tab on the local Rex server that runs an agent, focused or not.
+export async function spaces(): Promise<Map<string, Space>> {
+  const out = new Map<string, Space>();
+  const { sessions } = (await rex("session", "list", "--json")) as { sessions: Session[] };
+  for (const s of sessions) {
+    const view = await rex("api", "call", "session.view", JSON.stringify({ session_id: s.session_id }));
+    for (const w of view.windows ?? []) {
+      const blocks = (w.layers ?? []).flatMap((l: any) => l.blocks ?? [])
+        .filter((b: any) => b.creator_name === "com.superlogical.terminal");
+      const panes = await Promise.all(blocks.map(async (b: any) => {
+        const call = (method: string) => rex("api", "call", "block.method",
+          JSON.stringify({ session_id: s.session_id, block_id: b.block_id, method }));
+        const [status, proc] = await Promise.all([call("program_status").catch(() => null), call("process").catch(() => null)]);
+        const fg = proc?.foreground ?? proc?.child;
+        const agent = paneAgent(status?.records, classify(fg?.name, fg?.argv0));
+        return agent && { ...agent, cwd: fg?.cwd ?? "" };
+      }));
+      const agentPanes = panes.filter(Boolean) as { agent: string; state: string; cwd: string }[];
+      const state = spaceState(agentPanes);
+      if (!state) continue;
+      const cwd = agentPanes.find((p) => p.cwd)?.cwd ?? "";
+      out.set(w.window_id, { session: s.label, window: w.label ?? "", ...state, cwd, project: project(cwd) });
+    }
+  }
+  return out;
+}
+
+// Many spaces are open at once, which heartbeats (one running event per bucket)
+// cannot record. So this keeps one event per space and rewrites it in place by id
+// as it grows, starting a new one when the space's data (such as its state) changes.
+async function spacesLoop(dry: boolean, once: boolean, note: (msg: string) => void) {
+  const path = `/buckets/${encodeURIComponent(SPACES_BUCKET)}`;
+  let bucketReady = false;
+  const open = new Map<string, { id?: number; start: number; seen: number; data: Space }>();
+  const save = async (e: { id?: number; start: number; seen: number; data: Space }) => {
+    const [saved] = await aw(`${path}/events`, {
+      method: "POST",
+      body: JSON.stringify([{ ...(e.id ? { id: e.id } : {}), timestamp: new Date(e.start).toISOString(), duration: (e.seen - e.start) / 1000, data: e.data }]),
+    });
+    e.id ??= saved?.id;
+  };
+  while (true) {
+    const now = Date.now();
+    try {
+      const current = await spaces();
+      if (dry) console.log(JSON.stringify({ timestamp: new Date(now).toISOString(), bucket: SPACES_BUCKET, spaces: [...current.values()] }));
+      else {
+        if (!bucketReady) {
+          await aw(path, { method: "POST", body: JSON.stringify({ client: "aw-watcher-rex", type: SPACES_TYPE, hostname: config.hostname }) });
+          bucketReady = true;
+        }
+        for (const [key, e] of open) {
+          const data = current.get(key);
+          // A gap longer than a few polls (sleep, an outage) ends the event where it was last seen.
+          const continuous = now - e.seen <= spacesPoll * 3000;
+          if (data && continuous && JSON.stringify(data) === JSON.stringify(e.data)) { e.seen = now; await save(e); continue; }
+          // Changed: carry the old event up to now so states join without a gap. Closed or after a gap: leave it where it was last seen.
+          if (data && continuous) { e.seen = now; await save(e); }
+          open.delete(key);
+        }
+        for (const [key, data] of current) {
+          if (open.has(key)) continue;
+          const e = { start: now, seen: now, data };
+          await save(e);
+          open.set(key, e);
+        }
+      }
+      note("");
+    } catch (err) {
+      note(`spaces: ${(err as Error).message}`);
+      bucketReady = false;
+      open.clear(); // start fresh events rather than rewrite ones a lost bucket no longer has
+      if (once) process.exit(1);
+    }
+    if (once) return;
+    await Bun.sleep(Math.max(0, spacesPoll * 1000 - (Date.now() - now)));
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes("-h") || args.includes("--help")) {
     console.log("usage: aw-watcher-rex [--once] [--dry-run] [--session LABEL|ID]\n" +
       "  --once         poll once, print the event as JSON, send nothing\n" +
       "  --dry-run      keep polling, print each event as JSON, send nothing\n" +
-      "  --session S    track session S whether or not Rex is in front (for testing)");
+      "  --session S    track session S whether or not Rex is in front (for testing)\n" +
+      "  --no-spaces    do not record agent spaces (open and working time of every agent tab)");
     return;
   }
-  const known = new Set(["--once", "--dry-run", "--session", "-h", "--help"]);
+  const known = new Set(["--once", "--dry-run", "--session", "--no-spaces", "-h", "--help"]);
   const unknown = args.filter((a, j) => a.startsWith("-") && !known.has(a) && args[j - 1] !== "--session");
   if (unknown.length) {
     console.error(`aw-watcher-rex: unknown option ${unknown.join(" ")} (see --help)`);
@@ -195,7 +305,16 @@ async function main() {
     console.error("aw-watcher-rex: --session needs a session label or ID");
     process.exit(2);
   }
-  if (!dry) console.error(`aw-watcher-rex: sending to ${BUCKET} every ${config.poll}s`);
+  const withSpaces = !args.includes("--no-spaces") && !forceSession;
+  if (!dry) console.error(`aw-watcher-rex: sending to ${BUCKET} every ${config.poll}s` +
+    (withSpaces ? ` and ${SPACES_BUCKET} every ${spacesPoll}s` : ""));
+  let spacesNote = "";
+  const spacesDone = withSpaces
+    ? spacesLoop(dry, once, (msg) => {
+        if (msg && (msg !== spacesNote || once)) console.error(`aw-watcher-rex: ${msg}`);
+        spacesNote = msg;
+      })
+    : Promise.resolve();
 
   const heartbeat = (timestamp: string, data: Activity, pulsetime: number) =>
     aw(`/buckets/${encodeURIComponent(BUCKET)}/heartbeat?pulsetime=${pulsetime}`, {
@@ -247,7 +366,7 @@ async function main() {
       windowBucket = null;
       if (once) process.exit(1);
     }
-    if (once) return;
+    if (once) return await spacesDone;
     // Hold the cadence: polling time comes out of the interval, not on top of it.
     await Bun.sleep(Math.max(0, config.poll * 1000 - (Date.now() - started)));
   }
