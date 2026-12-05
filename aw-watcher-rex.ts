@@ -64,21 +64,16 @@ export function sessionsFromTitle(title: string | undefined, sessions: Session[]
     .map((s) => ({ session: s, window: title.slice(0, -(s.label.length + 3)) }));
 }
 
-const gitRoots = new Map<string, string | null>();
+// Not cached: it is a few stat calls per poll, and a later `git init` shows up at once.
 export function project(cwd: string): string {
   if (!cwd) return "";
-  if (!gitRoots.has(cwd)) {
-    let dir = cwd, root: string | null = null;
-    while (true) {
-      if (existsSync(join(dir, ".git"))) { root = dir; break; }
-      const up = dirname(dir);
-      if (up === dir) break;
-      dir = up;
-    }
-    // A git repo at $HOME (dotfiles) is not a project.
-    gitRoots.set(cwd, root === homedir() ? null : root);
+  const home = homedir();
+  if (cwd === home) return "~";
+  // Stop below $HOME: a git repo there (dotfiles) is not a project.
+  for (let dir = cwd; dir !== home && dirname(dir) !== dir; dir = dirname(dir)) {
+    if (existsSync(join(dir, ".git"))) return basename(dir);
   }
-  return basename(gitRoots.get(cwd) ?? cwd);
+  return basename(cwd);
 }
 
 const TIMEOUT_MS = 10_000;
@@ -87,7 +82,8 @@ async function rex(...args: string[]): Promise<any> {
   // --autostart=false: watching must never start a Rex server that is not running.
   const proc = Bun.spawn([config.rex, "--autostart=false", ...args], { stdout: "pipe", stderr: "pipe", timeout: TIMEOUT_MS });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-  if (code !== 0) throw new Error(`rex ${args.join(" ")}: ${err.trim() || out.trim()}`);
+  if (proc.signalCode) throw new Error(`rex ${args[0]} ${args[1] ?? ""}: timed out or killed (${proc.signalCode})`);
+  if (code !== 0) throw new Error(`rex ${args[0]} ${args[1] ?? ""}: ${err.trim() || out.trim() || `exit ${code}`}`);
   return JSON.parse(out);
 }
 
@@ -97,7 +93,8 @@ async function aw(path: string, init?: RequestInit): Promise<any> {
     headers: { "Content-Type": "application/json" },
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  if (!res.ok && res.status !== 304) throw new Error(`AW ${path}: HTTP ${res.status} ${await res.text()}`);
+  // The message leaves out the query string, so one outage logs as one repeated error.
+  if (!res.ok && res.status !== 304) throw new Error(`AW ${path.split("?")[0]}: HTTP ${res.status} ${await res.text()}`);
   return res.status === 304 ? null : res.json().catch(() => null);
 }
 
@@ -105,21 +102,28 @@ async function aw(path: string, init?: RequestInit): Promise<any> {
 // imported) must never decide what this one records. Looked up again whenever
 // it reads as stale, in case aw-watcher-window moved to a new bucket.
 let windowBucket: string | null = null;
-async function frontWindow(): Promise<{ app?: string; title?: string } | null> {
-  if (!windowBucket) {
-    const buckets = Object.values(await aw("/buckets/")) as any[];
-    windowBucket = buckets.find((b) => b.type === "currentwindow" && b.hostname === config.hostname)?.id ?? null;
-    if (!windowBucket) throw new Error(`no aw-watcher-window bucket for host ${config.hostname}; is aw-watcher-window running? (set AW_REX_HOSTNAME if its hostname differs)`);
-  }
-  const [ev] = await aw(`/buckets/${encodeURIComponent(windowBucket)}/events?limit=1`);
-  // Ignore a stale event, such as one left over when the window watcher stopped,
-  // and one from the future (a clock change).
+const latest = async (id: string) => (await aw(`/buckets/${encodeURIComponent(id)}/events?limit=1`))[0];
+// A stale event is one left over when the window watcher stopped; one from the
+// future comes from a clock change. Either way it says nothing about now.
+function fresh(ev: any): boolean {
   const age = ev ? Date.now() - (Date.parse(ev.timestamp) + ev.duration * 1000) : NaN;
-  if (!Number.isFinite(age) || age > Math.max(30, config.poll * 3) * 1000 || age < -30_000) {
+  return Number.isFinite(age) && age <= Math.max(30, config.poll * 3) * 1000 && age >= -30_000;
+}
+async function frontWindow(): Promise<{ app?: string; title?: string } | null> {
+  if (windowBucket) {
+    const ev = await latest(windowBucket);
+    if (fresh(ev)) return ev.data;
     windowBucket = null;
-    return null;
   }
-  return ev.data;
+  // Pick the bucket among this host's window buckets whose latest event is fresh.
+  const buckets = Object.values(await aw("/buckets/")) as any[];
+  const ids = buckets.filter((b) => b.type === "currentwindow" && b.hostname === config.hostname).map((b) => b.id);
+  if (!ids.length) throw new Error(`no aw-watcher-window bucket for host ${config.hostname}; is aw-watcher-window running? (set AW_REX_HOSTNAME if its hostname differs)`);
+  for (const id of ids) {
+    const ev = await latest(id);
+    if (fresh(ev)) { windowBucket = id; return ev.data; }
+  }
+  return null;
 }
 
 export type Activity = { session: string; window: string; program: string; process: string; cwd: string; project: string };
@@ -139,19 +143,16 @@ export async function poll(forceSession?: string): Promise<{ data?: Activity; sk
     window = view.windows.find((w: any) => w.window_id === view.active_window_id);
   } else {
     const candidates = sessionsFromTitle(win?.title, sessions);
-    if (!candidates.length) return { skip: "Rex window title matches no session" };
-    for (const c of candidates) {
+    if (!candidates.length) return { skip: `Rex window title matches no local session: ${JSON.stringify(win?.title ?? "")}` };
+    const seen = await Promise.all(candidates.map(async (c) => {
       const v = await rex("api", "call", "session.view", JSON.stringify({ session_id: c.session.session_id }));
-      const w = v.windows.find((w: any) => w.window_id === v.active_window_id);
-      if (w?.label === c.window) { session = c.session; view = v; window = w; break; }
-    }
-    if (!session) {
-      // No active window label matched the title. Trust the title only when it names one session.
-      if (candidates.length > 1) return { skip: "Rex window title matches several sessions" };
-      session = candidates[0].session;
-      view = await rex("api", "call", "session.view", JSON.stringify({ session_id: session.session_id }));
-      window = view.windows.find((w: any) => w.window_id === view.active_window_id);
-    }
+      return { ...c, view: v, window: v.windows.find((w: any) => w.window_id === v.active_window_id), wanted: c.window };
+    }));
+    // One candidate: trust the title. Several (labels containing " - ", or two sessions
+    // with the same label): exactly one active tab label must agree with the title.
+    const pick = seen.length === 1 ? seen : seen.filter((c) => c.window?.label === c.wanted);
+    if (pick.length !== 1) return { skip: "Rex window title fits several sessions" };
+    ({ session, view, window } = pick[0]);
   }
   if (!window?.focused_block_id) return { skip: "no focused pane" };
   const proc = await rex("api", "call", "block.method",
@@ -180,6 +181,12 @@ async function main() {
       "  --session S    track session S whether or not Rex is in front (for testing)");
     return;
   }
+  const known = new Set(["--once", "--dry-run", "--session", "-h", "--help"]);
+  const unknown = args.filter((a, j) => a.startsWith("-") && !known.has(a) && args[j - 1] !== "--session");
+  if (unknown.length) {
+    console.error(`aw-watcher-rex: unknown option ${unknown.join(" ")} (see --help)`);
+    process.exit(2);
+  }
   const once = args.includes("--once");
   const dry = once || args.includes("--dry-run");
   const i = args.indexOf("--session");
@@ -198,7 +205,14 @@ async function main() {
 
   let bucketReady = false;
   let last: Activity | null = null; // what the previous poll sent; null after a skip or an error
-  let lastError = "";
+  let lastAt = 0;
+  let lastNote = "";
+  // Log each error or unusual skip once while it repeats, so a stopped Rex or
+  // ActivityWatch, or a window watcher without titles, shows up without filling the log.
+  const note = (msg: string) => {
+    if (msg && (msg !== lastNote || once)) console.error(`aw-watcher-rex: ${msg}`);
+    lastNote = msg;
+  };
   while (true) {
     const started = Date.now();
     const timestamp = new Date(started).toISOString();
@@ -214,19 +228,20 @@ async function main() {
           bucketReady = true;
         }
         if (data) {
+          // Merge with the previous event only if it was sent within pulsetime (no sleep or slow poll since).
+          const recent = last && started - lastAt <= config.pulsetime * 1000;
           // On a switch, carry the previous event up to now so no time falls between the two.
-          if (last && JSON.stringify(last) !== JSON.stringify(data)) await heartbeat(timestamp, last, config.pulsetime);
-          // After a skip, start a new event rather than merge across the time spent elsewhere.
-          await heartbeat(timestamp, data, last ? config.pulsetime : 0);
+          if (recent && JSON.stringify(last) !== JSON.stringify(data)) await heartbeat(timestamp, last!, config.pulsetime);
+          // After a skip or a gap, start a new event rather than merge across the time spent elsewhere.
+          await heartbeat(timestamp, data, recent ? config.pulsetime : 0);
         }
       }
       last = data ?? null;
-      lastError = "";
+      lastAt = started;
+      // Another app in front is normal; other skips (no session, no titles) are worth one log line.
+      note(skip && !skip.startsWith("frontmost app") ? skip : "");
     } catch (e) {
-      const msg = (e as Error).message;
-      // Log each error once while it repeats, so a stopped Rex or ActivityWatch does not fill the log.
-      if (msg !== lastError || once) console.error(`aw-watcher-rex: ${msg}`);
-      lastError = msg;
+      note((e as Error).message);
       last = null;
       bucketReady = false; // re-create the bucket next time, in case it was deleted
       windowBucket = null;

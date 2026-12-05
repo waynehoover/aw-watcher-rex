@@ -21,7 +21,7 @@ Rex has no API that says which session the app is showing, which is why the watc
 
 - macOS with ActivityWatch running, including aw-watcher-window (the default) with the Accessibility permission it asks for, since window titles need it
 - Rex, with the `rex` CLI on `PATH` (or set `REX_BIN`)
-- [Bun](https://bun.sh) 1.1 or newer
+- [Bun](https://bun.sh) 1.3 or newer
 
 ## Install and run
 
@@ -127,11 +127,11 @@ Bucket `aw-watcher-rex_<hostname>`, event type `app.terminal.activity`, client `
 
 ## Queries
 
-Paste into the ActivityWatch Query page, replacing `my-mac.local` with your hostname (the suffix of your `aw-watcher-afk_` bucket). Naming both buckets keeps the AFK data and the Rex data from the same machine. Time per session and program, counting only time you were not AFK:
+Paste into the ActivityWatch Query page, replacing `my-mac.local` with your hostname (the suffix of your `aw-watcher-afk_` bucket). Naming both buckets keeps the AFK data and the Rex data from the same machine. The Rex events are not flooded: the watcher already closes the gaps between them, and the gaps it leaves are time spent outside Rex. Time per session and program, counting only time you were not AFK:
 
 ```
 afk = flood(query_bucket("aw-watcher-afk_my-mac.local"));
-rex = flood(query_bucket("aw-watcher-rex_my-mac.local"));
+rex = query_bucket("aw-watcher-rex_my-mac.local");
 rex = filter_period_intersect(rex, filter_keyvals(afk, "status", ["not-afk"]));
 RETURN = sort_by_duration(merge_events_by_keys(rex, ["session", "program"]));
 ```
@@ -144,7 +144,7 @@ curl -s localhost:5600/api/0/query/ -H 'Content-Type: application/json' -d @- <<
   "timeperiods": ["2026-01-05T00:00:00Z/2026-01-12T00:00:00Z"],
   "query": [
     "afk = flood(query_bucket(\"aw-watcher-afk_my-mac.local\"));",
-    "rex = flood(query_bucket(\"aw-watcher-rex_my-mac.local\"));",
+    "rex = query_bucket(\"aw-watcher-rex_my-mac.local\");",
     "rex = filter_period_intersect(rex, filter_keyvals(afk, \"status\", [\"not-afk\"]));",
     "RETURN = sort_by_duration(merge_events_by_keys(rex, [\"session\", \"program\"]));"
   ]
@@ -162,8 +162,8 @@ bun test
 
 - macOS only in practice: it needs aw-watcher-window to report Rex as the frontmost app.
 - With several Rex windows open, the session comes from the focused window's title, so it follows whichever one is in front.
-- If a title fits several sessions and no active tab label settles it, that poll records nothing.
-- `project` is read from the local disk, so for a pane on a remote Rex host it is just the last part of `cwd`.
+- If a title fits several sessions (labels containing ` - `, or two sessions with the same label) and the active tab labels do not settle it, that poll records nothing.
+- Only sessions on the local Rex server are tracked. A session on a remote host (`rex -S HOST`) is not recorded.
 
 ## License
 
