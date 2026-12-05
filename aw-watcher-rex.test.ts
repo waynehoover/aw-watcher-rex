@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { classify, paneAgent, project, sessionsFromTitle, spaceState } from "./aw-watcher-rex";
+import { advance, classify, paneAgent, project, sessionsFromTitle, spaceState } from "./aw-watcher-rex";
 
 test("classify maps process names to programs", () => {
   expect(classify("claude.exe")).toBe("Claude");
@@ -16,6 +16,8 @@ test("classify maps process names to programs", () => {
   expect(classify("fish")).toBe("Shell");
   expect(classify("node", "/opt/tools/bin/codex")).toBe("Codex");
   expect(classify("htop")).toBe("htop");
+  expect(classify("gemini")).toBe("Gemini");
+  expect(classify("opencode")).toBe("OpenCode");
   expect(classify("claude", null)).toBe("Claude");
   expect(classify(null, null)).toBe("");
 });
@@ -52,18 +54,54 @@ test("paneAgent reads Rex status records, checked against the program in front",
   expect(paneAgent([rec("blocked")], "Claude")).toEqual({ agent: "claude-code", state: "blocked" });
   // The agent exited: its last report, even "working", no longer counts.
   expect(paneAgent([rec("working")], "Shell")).toEqual({ agent: "claude-code", state: "exited" });
-  // Another agent in front than the one that left a report.
-  expect(paneAgent([rec("done")], "Codex")).toEqual({ agent: "codex", state: "running" });
-  expect(paneAgent([], "Codex")).toEqual({ agent: "codex", state: "running" });
+  // An agent without a report of its own: working while it uses CPU, else idle.
+  expect(paneAgent([rec("done")], "Codex", true)).toEqual({ agent: "codex", state: "working" });
+  expect(paneAgent([], "Codex")).toEqual({ agent: "codex", state: "idle" });
+  expect(paneAgent([], "Gemini", true)).toEqual({ agent: "gemini", state: "working" });
   expect(paneAgent(null, "Shell")).toBeNull();
   expect(paneAgent([{ state: "working" }], "Shell")).toBeNull();
   expect(paneAgent([{ state: "working", effective_app: "", app: "claude-code" }], "Claude")).toEqual({ agent: "claude-code", state: "working" });
+  // A leftover report from another agent does not hide the one in front.
+  expect(paneAgent([rec("working", "codex"), rec("blocked")], "Claude")).toEqual({ agent: "claude-code", state: "blocked" });
+  // An agent outside the table that reports its own status.
+  expect(paneAgent([rec("working", "opencode")], "opencode")).toEqual({ agent: "opencode", state: "working" });
 });
 
 test("spaceState takes the busiest pane and lists every agent", () => {
   expect(spaceState([])).toBeNull();
   expect(spaceState([{ agent: "claude-code", state: "done" }, { agent: "codex", state: "working" }]))
     .toEqual({ agent: "claude-code,codex", state: "working" });
-  expect(spaceState([{ agent: "claude-code", state: "done" }, { agent: "codex", state: "running" }]))
-    .toEqual({ agent: "claude-code,codex", state: "running" });
+  expect(spaceState([{ agent: "claude-code", state: "done" }, { agent: "codex", state: "idle" }]))
+    .toEqual({ agent: "claude-code,codex", state: "idle" });
+});
+
+test("advance turns looks at Rex into finished stretches", () => {
+  const data = (state: string) => ({ session: "s", window: "w", window_id: "w1", agent: "claude-code", state, cwd: "", project: "" });
+  const look = (state?: string, unsure: string[] = []) => ({
+    current: new Map(state ? [["w1", { data: data(state), sessionId: "s1" }]] : []),
+    unsure: new Set(unsure),
+  });
+  const open = new Map();
+  const gap = 90_000;
+  expect(advance(open, look("working"), 0, gap)).toEqual([]);
+  expect(advance(open, look("working"), 30_000, gap)).toEqual([]);
+  // A change ends the old stretch at the time of the look.
+  expect(advance(open, look("done"), 60_000, gap)).toEqual([{ start: 0, end: 60_000, data: data("working") }]);
+  // Rex unreadable for a short while: nothing ends.
+  expect(advance(open, null, 90_000, gap)).toEqual([]);
+  expect(advance(open, look(undefined, ["s1"]), 120_000, gap)).toEqual([]);
+  // A clock step back is ignored.
+  expect(advance(open, look("done"), 50_000, gap)).toEqual([]);
+  expect(advance(open, look("done"), 150_000, gap)).toEqual([]);
+  // Closed: ends where it was last seen.
+  expect(advance(open, look(), 180_000, gap)).toEqual([{ start: 60_000, end: 150_000, data: data("done") }]);
+  expect(open.size).toBe(0);
+  // Unchanged for 10 minutes: a finished segment, and the stretch goes on.
+  advance(open, look("working"), 0, gap);
+  let out: any[] = [];
+  for (let t = 30_000; t <= 600_000; t += 30_000) out = out.concat(advance(open, look("working"), t, gap));
+  expect(out).toEqual([{ start: 0, end: 600_000, data: data("working") }]);
+  // Rex unreadable for longer than the gap: ends at last seen.
+  expect(advance(open, null, 700_000, gap)).toEqual([]);
+  expect(open.size).toBe(0);
 });

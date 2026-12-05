@@ -19,16 +19,19 @@ Rex has no API that says which session the app is showing, which is why the watc
 
 ### Agent spaces
 
-Coding agents often work in tabs you never look at. So every 30 seconds the watcher also goes through every tab in every session on the local Rex server, focused or not, and records each tab that runs an agent to a second bucket, `aw-watcher-rex-spaces_<hostname>`. A pane runs an agent when it reports a status to Rex (Claude Code does, through Rex's agent hooks: working, blocked on you, done) or when its foreground program is Claude or Codex. A tab's state is its busiest agent pane's.
+Coding agents often work in tabs you never look at. So every 30 seconds the watcher also goes through every tab in every session on the local Rex server, focused or not, and records each tab that runs an agent to a second bucket, `aw-watcher-rex-spaces_<hostname>`. It works with any agent:
 
-Each agent tab has one event for as long as nothing about it changes. The event grows while the tab stays open, and a new one starts when its state, label or directory changes. That gives two numbers per tab:
+- **Agents that report their status to Rex** (Claude Code does, as `working`, `blocked` on you, `idle` or `done`) are recorded with that status, whatever their name.
+- **Known agents that report nothing**: Codex, Gemini, OpenCode, Aider, Goose, Copilot, Amp, Cursor, Crush and Qwen, found by their process name (the `AGENTS` list in the code). They count as `working` while their process uses CPU (at least 2.5% of one core over a pass, set with `AW_REX_BUSY_CPU`) and `idle` otherwise. A working agent streams output and animates its spinner; an idle one waiting for you uses next to none.
+
+A tab's state is its busiest agent pane's. The time a tab spends in each state gives two numbers per tab:
 
 - **open time**: the sum of all its events, from when the agent appeared to when the tab closed;
 - **working time**: the sum of its `working` events.
 
 These are wall-clock times, not intersected with AFK, since agents work while you are away.
 
-Many tabs are open at once, which ActivityWatch heartbeats (one running event per bucket) cannot record, so the watcher keeps each tab's current stretch in memory and writes it as a finished event when the tab's state, label or directory changes, when the tab closes, when the watcher stops, and every 10 minutes while nothing changes. Recent time therefore shows up in ActivityWatch up to 10 minutes late. Only one watcher can write to a bucket at a time, so a second copy refuses to start rather than double the totals. Turn agent spaces off with `--no-spaces`.
+Many tabs are open at once, which ActivityWatch heartbeats (one running event per bucket) cannot record, so the watcher keeps each tab's current stretch in memory and writes it as a finished event when the tab's state, label or directory changes, when the tab closes, when the watcher stops (SIGTERM, SIGINT or SIGHUP), and every 10 minutes while nothing changes. So an unchanged tab open for 25 minutes is three events: 10, 10 and 5 minutes. Recent time shows up in ActivityWatch up to 10 minutes late, and a crash loses up to that much. Writes that fail are kept and retried, so an ActivityWatch outage delays them without losing time. Only one watcher can write to a bucket at a time, so a second copy refuses to start rather than double the totals. Turn agent spaces off with `--no-spaces`.
 
 ## Requirements
 
@@ -52,7 +55,7 @@ There are no dependencies to install. `--once` prints two JSON lines: the focus 
 {"timestamp":"2026-01-05T17:02:11.410Z","bucket":"aw-watcher-rex-spaces_my-mac.local","spaces":[{"session":"api","window":"server","window_id":"window:0198...","agent":"claude-code","state":"working","cwd":"/Users/me/src/api","project":"api"}]}
 ```
 
-or, with another app in front:
+or, with another app in front, a skip line in place of the first:
 
 ```json
 {"timestamp":"2026-01-05T17:02:16.120Z","skip":"frontmost app is Safari"}
@@ -116,6 +119,7 @@ All optional, through environment variables:
 | `AW_REX_HOSTNAME` | the machine's hostname | Hostname for the bucket name and to find this machine's window watcher bucket |
 | `AW_REX_APP` | `Rex` | App name aw-watcher-window reports for Rex |
 | `AW_REX_SPACES_POLL` | `30` | Seconds between passes over all agent tabs |
+| `AW_REX_BUSY_CPU` | `2.5` | Percent of one core over a pass at which an agent that reports nothing counts as working |
 | `AW_REX_SPACES_BUCKET` | `aw-watcher-rex-spaces_<hostname>` | Bucket for agent spaces |
 | `REX_BIN` | `rex` | The Rex CLI |
 
@@ -155,7 +159,7 @@ Agent spaces: bucket `aw-watcher-rex-spaces_<hostname>`, event type `app.termina
 | `window` | `fix login` | Tab label |
 | `window_id` | `window:0198...` | Rex's ID for the tab, which stays the same when the label changes |
 | `agent` | `claude-code` | Agents in the tab, from their status reports or their program, comma-separated |
-| `state` | `working` | What the agent last reported, such as `working`, `blocked`, `idle` or `done`; `running` for an agent in front that reports nothing (such as Codex without Rex hooks, so it never counts as `working`); `exited` when the agent that reported is no longer running |
+| `state` | `working` | What the agent reported, such as `working`, `blocked`, `idle` or `done`; for an agent that reports nothing, `working` or `idle` from its CPU use; `exited` when the agent that reported is no longer running |
 | `cwd`, `project` | | As above, from the first agent pane |
 
 ## Queries
@@ -209,7 +213,7 @@ bun test
 - With several Rex windows open, the session comes from the focused window's title, so it follows whichever one is in front.
 - If a title fits several sessions (labels containing ` - `, or two sessions with the same label) and the active tab labels do not settle it, that poll records nothing.
 - Agent spaces look at every tab every 30 seconds, so open and working time are accurate to about that, and a stretch shorter than that may not be recorded.
-- An agent only counts as `working` while it runs in front in its pane and says so. Agents that do not report status to Rex show as `running` instead.
+- An agent only counts as `working` while it runs in front in its pane. For agents that do not report status, working is inferred from CPU use, so a long wait on a slow model reply with no spinner may count as idle, and a new agent counts as idle for its first pass. An agent missing from the `AGENTS` list that reports nothing is not tracked; add it to the list.
 - Only sessions on the local Rex server are tracked. A session on a remote host (`rex -S HOST`) is not recorded.
 
 ## License
