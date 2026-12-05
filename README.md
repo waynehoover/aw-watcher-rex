@@ -1,6 +1,6 @@
 # aw-watcher-rex
 
-An [ActivityWatch](https://activitywatch.net) watcher for [Rex](https://www.superlogical.com/rex), the terminal workspace by Superlogical. It records which Rex session you are looking at and which program runs in its focused pane, so ActivityWatch can tell you things like "3h in Claude Code in session `api`, 40m in a shell, 20m in Codex".
+An [ActivityWatch](https://activitywatch.net) watcher for [Rex](https://www.superlogical.com/rex), the terminal workspace by Superlogical. It records which Rex session you are looking at and which program runs in its focused pane, so ActivityWatch can tell you things like "3h of Claude in session `api`, 40m in a shell, 20m in Codex".
 
 ActivityWatch's window watcher already sees Rex windows (app `Rex`, title `<tab> - <session>`), so it can total time per session. It cannot see what runs inside the pane: aw-watcher-rex adds the program, the process, the working directory and the project.
 
@@ -9,17 +9,17 @@ ActivityWatch's window watcher already sees Rex windows (app `Rex`, title `<tab>
 Every 5 seconds the watcher:
 
 1. reads the current event of ActivityWatch's own window watcher. If the frontmost app is not Rex, it sends nothing;
-2. matches the window title `<tab> - <session>` against `rex session list` to find the session on screen;
+2. matches the window title `<tab> - <session>` against `rex session list` to find the session on screen. When labels make the title ambiguous (`logs - web - staging`), the session whose active tab has the matching label wins;
 3. asks Rex (`session.view`) for the session's active tab and focused pane, and (`block.method process`) for the pane's foreground process and its working directory;
 4. sends a heartbeat to the bucket `aw-watcher-rex_<hostname>`.
 
-Heartbeats with the same data merge into one event, so a long stretch in one pane is one event. AFK time is left to aw-watcher-afk: intersect with its not-afk events in queries, as the ActivityWatch dashboard does (see below).
+Heartbeats with the same data merge into one event, so a long stretch in one pane is one event. When the pane, program or directory changes, the previous event is carried up to the switch, so no time falls between events. When you leave Rex, the next event starts fresh instead of merging across the time you were away. AFK time is left to aw-watcher-afk: intersect with its not-afk events in queries, as the ActivityWatch dashboard does (see below).
 
 Rex has no API that says which session the app is showing, which is why the watcher leans on aw-watcher-window. The default ActivityWatch install runs it.
 
 ## Requirements
 
-- macOS with ActivityWatch running, including aw-watcher-window (the default)
+- macOS with ActivityWatch running, including aw-watcher-window (the default) with the Accessibility permission it asks for, since window titles need it
 - Rex, with the `rex` CLI on `PATH` (or set `REX_BIN`)
 - [Bun](https://bun.sh) 1.1 or newer
 
@@ -76,7 +76,7 @@ Save this as `~/Library/LaunchAgents/com.github.aw-watcher-rex.plist`, replacing
 </plist>
 ```
 
-`which rex` prints the path for `REX_BIN`. launchd gives agents a bare `PATH`, so give full paths. Then:
+`REX_BIN` can be any path to the Rex CLI, such as the one `which rex` prints. launchd gives agents a bare `PATH`, so give full paths. Then:
 
 ```sh
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.github.aw-watcher-rex.plist
@@ -91,9 +91,9 @@ All optional, through environment variables:
 | --- | --- | --- |
 | `AW_SERVER` | `http://localhost:5600` | ActivityWatch server |
 | `AW_REX_POLL` | `5` | Seconds between polls |
-| `AW_REX_PULSETIME` | poll + 5 | Heartbeats closer together than this merge |
+| `AW_REX_PULSETIME` | poll + 2 | Heartbeats closer together than this merge; keep it above the poll interval |
 | `AW_REX_BUCKET` | `aw-watcher-rex_<hostname>` | Bucket to write to |
-| `AW_REX_HOSTNAME` | the machine's hostname | Hostname for the bucket name and to pick the window watcher's bucket |
+| `AW_REX_HOSTNAME` | the machine's hostname | Hostname for the bucket name and to find this machine's window watcher bucket |
 | `AW_REX_APP` | `Rex` | App name aw-watcher-window reports for Rex |
 | `REX_BIN` | `rex` | The Rex CLI |
 
@@ -127,11 +127,11 @@ Bucket `aw-watcher-rex_<hostname>`, event type `app.terminal.activity`, client `
 
 ## Queries
 
-Paste into the ActivityWatch Query page (Raw JSON off). Time per session and program, counting only time you were not AFK:
+Paste into the ActivityWatch Query page, replacing `my-mac.local` with your hostname (the suffix of your `aw-watcher-afk_` bucket). Naming both buckets keeps the AFK data and the Rex data from the same machine. Time per session and program, counting only time you were not AFK:
 
 ```
-afk = flood(query_bucket(find_bucket("aw-watcher-afk_")));
-rex = flood(query_bucket(find_bucket("aw-watcher-rex_")));
+afk = flood(query_bucket("aw-watcher-afk_my-mac.local"));
+rex = flood(query_bucket("aw-watcher-rex_my-mac.local"));
 rex = filter_period_intersect(rex, filter_keyvals(afk, "status", ["not-afk"]));
 RETURN = sort_by_duration(merge_events_by_keys(rex, ["session", "program"]));
 ```
@@ -141,10 +141,10 @@ Use `["program"]` for time per program, `["session"]` per session, or `["project
 ```sh
 curl -s localhost:5600/api/0/query/ -H 'Content-Type: application/json' -d @- <<'EOF'
 {
-  "timeperiods": ["2026-01-05T00:00:00/2026-01-12T00:00:00"],
+  "timeperiods": ["2026-01-05T00:00:00Z/2026-01-12T00:00:00Z"],
   "query": [
-    "afk = flood(query_bucket(find_bucket(\"aw-watcher-afk_\")));",
-    "rex = flood(query_bucket(find_bucket(\"aw-watcher-rex_\")));",
+    "afk = flood(query_bucket(\"aw-watcher-afk_my-mac.local\"));",
+    "rex = flood(query_bucket(\"aw-watcher-rex_my-mac.local\"));",
     "rex = filter_period_intersect(rex, filter_keyvals(afk, \"status\", [\"not-afk\"]));",
     "RETURN = sort_by_duration(merge_events_by_keys(rex, [\"session\", \"program\"]));"
   ]
@@ -162,7 +162,8 @@ bun test
 
 - macOS only in practice: it needs aw-watcher-window to report Rex as the frontmost app.
 - With several Rex windows open, the session comes from the focused window's title, so it follows whichever one is in front.
-- If two sessions end the same title, the longer label wins (`a - b` over `b`).
+- If a title fits several sessions and no active tab label settles it, that poll records nothing.
+- `project` is read from the local disk, so for a pane on a remote Rex host it is just the last part of `cwd`.
 
 ## License
 

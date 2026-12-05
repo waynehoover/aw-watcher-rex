@@ -9,15 +9,23 @@
 // current event of ActivityWatch's own window watcher: app "Rex", title
 // "<window label> - <session label>".
 
-import { hostname } from "node:os";
+import { homedir, hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { existsSync } from "node:fs";
 
 const env = process.env;
+function seconds(name: string, fallback: number): number {
+  const raw = env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) throw new Error(`${name} must be a positive number of seconds, got "${raw}"`);
+  return n;
+}
+const pollSeconds = seconds("AW_REX_POLL", 5);
 export const config = {
   server: (env.AW_SERVER ?? "http://localhost:5600").replace(/\/$/, ""),
-  poll: Number(env.AW_REX_POLL ?? 5),
-  pulsetime: Number(env.AW_REX_PULSETIME ?? Number(env.AW_REX_POLL ?? 5) + 5),
+  poll: pollSeconds,
+  pulsetime: seconds("AW_REX_PULSETIME", pollSeconds + 2),
   rex: env.REX_BIN ?? "rex",
   hostname: env.AW_REX_HOSTNAME ?? hostname(),
   app: env.AW_REX_APP ?? "Rex",
@@ -34,25 +42,26 @@ export const PROGRAMS: [RegExp, string][] = [
   [/^n?vim?$/, "Vim"],
 ];
 
-export function classify(name: string, argv0 = ""): string {
-  const clean = (s: string) => basename(s).toLowerCase().replace(/\.exe$/, "");
+export function classify(name?: string | null, argv0?: string | null): string {
+  const clean = (s?: string | null) => (s ? basename(s).toLowerCase().replace(/\.exe$/, "") : "");
   for (const candidate of [clean(name), clean(argv0)]) {
     for (const [re, program] of PROGRAMS) if (candidate && re.test(candidate)) return program;
   }
-  return name;
+  return name ?? "";
 }
 
 type Session = { session_id: string; label: string };
 
-// Finds the session whose label ends the window title. The longest label wins,
-// so "a - b" beats "b" when both exist.
-export function sessionFromTitle(title: string, sessions: Session[]): { session: Session; window: string } | null {
-  let best: Session | null = null;
-  for (const s of sessions) {
-    if (title.endsWith(" - " + s.label) && (!best || s.label.length > best.label.length)) best = s;
-  }
-  if (!best) return null;
-  return { session: best, window: title.slice(0, -(best.label.length + 3)) };
+// Every way to read the title as "<window label> - <session label>", longest session
+// label first. Labels can contain " - ", so "logs - web - staging" may be window
+// "logs" in session "web - staging" or window "logs - web" in session "staging";
+// poll() settles it by asking each candidate session for its active window's label.
+export function sessionsFromTitle(title: string | undefined, sessions: Session[]): { session: Session; window: string }[] {
+  if (!title) return [];
+  return sessions
+    .filter((s) => s.label && title.endsWith(" - " + s.label))
+    .sort((a, b) => b.label.length - a.label.length)
+    .map((s) => ({ session: s, window: title.slice(0, -(s.label.length + 3)) }));
 }
 
 const gitRoots = new Map<string, string | null>();
@@ -66,13 +75,17 @@ export function project(cwd: string): string {
       if (up === dir) break;
       dir = up;
     }
-    gitRoots.set(cwd, root);
+    // A git repo at $HOME (dotfiles) is not a project.
+    gitRoots.set(cwd, root === homedir() ? null : root);
   }
   return basename(gitRoots.get(cwd) ?? cwd);
 }
 
+const TIMEOUT_MS = 10_000;
+
 async function rex(...args: string[]): Promise<any> {
-  const proc = Bun.spawn([config.rex, ...args], { stdout: "pipe", stderr: "pipe" });
+  // --autostart=false: watching must never start a Rex server that is not running.
+  const proc = Bun.spawn([config.rex, "--autostart=false", ...args], { stdout: "pipe", stderr: "pipe", timeout: TIMEOUT_MS });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   if (code !== 0) throw new Error(`rex ${args.join(" ")}: ${err.trim() || out.trim()}`);
   return JSON.parse(out);
@@ -82,24 +95,30 @@ async function aw(path: string, init?: RequestInit): Promise<any> {
   const res = await fetch(config.server + "/api/0" + path, {
     ...init,
     headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!res.ok && res.status !== 304) throw new Error(`AW ${path}: HTTP ${res.status} ${await res.text()}`);
   return res.status === 304 ? null : res.json().catch(() => null);
 }
 
+// The window watcher's bucket for this machine only: another machine's (synced or
+// imported) must never decide what this one records. Looked up again whenever
+// it reads as stale, in case aw-watcher-window moved to a new bucket.
 let windowBucket: string | null = null;
-async function frontWindow(): Promise<{ app: string; title: string } | null> {
+async function frontWindow(): Promise<{ app?: string; title?: string } | null> {
   if (!windowBucket) {
     const buckets = Object.values(await aw("/buckets/")) as any[];
-    const windows = buckets.filter((b) => b.type === "currentwindow");
-    windowBucket = (windows.find((b) => b.hostname === config.hostname) ?? windows[0])?.id ?? null;
-    if (!windowBucket) throw new Error("no aw-watcher-window bucket found; is aw-watcher-window running?");
+    windowBucket = buckets.find((b) => b.type === "currentwindow" && b.hostname === config.hostname)?.id ?? null;
+    if (!windowBucket) throw new Error(`no aw-watcher-window bucket for host ${config.hostname}; is aw-watcher-window running? (set AW_REX_HOSTNAME if its hostname differs)`);
   }
   const [ev] = await aw(`/buckets/${encodeURIComponent(windowBucket)}/events?limit=1`);
-  if (!ev) return null;
-  // Ignore a stale event, such as one left over when the window watcher stopped.
-  const end = Date.parse(ev.timestamp) + ev.duration * 1000;
-  if (Date.now() - end > Math.max(30, config.poll * 3) * 1000) return null;
+  // Ignore a stale event, such as one left over when the window watcher stopped,
+  // and one from the future (a clock change).
+  const age = ev ? Date.now() - (Date.parse(ev.timestamp) + ev.duration * 1000) : NaN;
+  if (!Number.isFinite(age) || age > Math.max(30, config.poll * 3) * 1000 || age < -30_000) {
+    windowBucket = null;
+    return null;
+  }
   return ev.data;
 }
 
@@ -107,19 +126,33 @@ export type Activity = { session: string; window: string; program: string; proce
 
 // One poll: what the focused Rex pane is running, or why there is nothing to send.
 export async function poll(forceSession?: string): Promise<{ data?: Activity; skip?: string }> {
+  // Check the front app first, so nothing calls Rex while another app is in front.
+  const win = forceSession ? null : await frontWindow();
+  if (!forceSession && win?.app !== config.app) return { skip: `frontmost app is ${win?.app ?? "unknown"}` };
+
   const { sessions } = (await rex("session", "list", "--json")) as { sessions: Session[] };
-  let session: Session | undefined;
+  let session: Session | undefined, view: any, window: any;
   if (forceSession) {
     session = sessions.find((s) => s.label === forceSession || s.session_id === forceSession);
     if (!session) return { skip: `no session ${forceSession}` };
+    view = await rex("api", "call", "session.view", JSON.stringify({ session_id: session.session_id }));
+    window = view.windows.find((w: any) => w.window_id === view.active_window_id);
   } else {
-    const win = await frontWindow();
-    if (!win || win.app !== config.app) return { skip: `frontmost app is ${win?.app ?? "unknown"}` };
-    session = sessionFromTitle(win.title, sessions)?.session;
-    if (!session) return { skip: "Rex window title matches no session" };
+    const candidates = sessionsFromTitle(win?.title, sessions);
+    if (!candidates.length) return { skip: "Rex window title matches no session" };
+    for (const c of candidates) {
+      const v = await rex("api", "call", "session.view", JSON.stringify({ session_id: c.session.session_id }));
+      const w = v.windows.find((w: any) => w.window_id === v.active_window_id);
+      if (w?.label === c.window) { session = c.session; view = v; window = w; break; }
+    }
+    if (!session) {
+      // No active window label matched the title. Trust the title only when it names one session.
+      if (candidates.length > 1) return { skip: "Rex window title matches several sessions" };
+      session = candidates[0].session;
+      view = await rex("api", "call", "session.view", JSON.stringify({ session_id: session.session_id }));
+      window = view.windows.find((w: any) => w.window_id === view.active_window_id);
+    }
   }
-  const view = await rex("api", "call", "session.view", JSON.stringify({ session_id: session.session_id }));
-  const window = view.windows.find((w: any) => w.window_id === view.active_window_id);
   if (!window?.focused_block_id) return { skip: "no focused pane" };
   const proc = await rex("api", "call", "block.method",
     JSON.stringify({ session_id: session.session_id, block_id: window.focused_block_id, method: "process" }));
@@ -131,7 +164,7 @@ export async function poll(forceSession?: string): Promise<{ data?: Activity; sk
       session: session.label,
       window: window.label ?? "",
       program: classify(fg.name, fg.argv0),
-      process: fg.name,
+      process: fg.name ?? "",
       cwd,
       project: project(cwd),
     },
@@ -151,33 +184,57 @@ async function main() {
   const dry = once || args.includes("--dry-run");
   const i = args.indexOf("--session");
   const forceSession = i >= 0 ? args[i + 1] : undefined;
-
-  if (!dry) {
-    await aw(`/buckets/${encodeURIComponent(BUCKET)}`, {
-      method: "POST",
-      body: JSON.stringify({ client: "aw-watcher-rex", type: EVENT_TYPE, hostname: config.hostname }),
-    });
-    console.error(`aw-watcher-rex: sending to ${BUCKET} every ${config.poll}s`);
+  if (i >= 0 && (!forceSession || forceSession.startsWith("-"))) {
+    console.error("aw-watcher-rex: --session needs a session label or ID");
+    process.exit(2);
   }
+  if (!dry) console.error(`aw-watcher-rex: sending to ${BUCKET} every ${config.poll}s`);
 
+  const heartbeat = (timestamp: string, data: Activity, pulsetime: number) =>
+    aw(`/buckets/${encodeURIComponent(BUCKET)}/heartbeat?pulsetime=${pulsetime}`, {
+      method: "POST",
+      body: JSON.stringify({ timestamp, duration: 0, data }),
+    });
+
+  let bucketReady = false;
+  let last: Activity | null = null; // what the previous poll sent; null after a skip or an error
+  let lastError = "";
   while (true) {
-    const timestamp = new Date().toISOString();
+    const started = Date.now();
+    const timestamp = new Date(started).toISOString();
     try {
       const { data, skip } = await poll(forceSession);
       if (dry) console.log(JSON.stringify(data ? { timestamp, bucket: BUCKET, data } : { timestamp, skip }));
-      else if (data) {
-        await aw(`/buckets/${encodeURIComponent(BUCKET)}/heartbeat?pulsetime=${config.pulsetime}`, {
-          method: "POST",
-          body: JSON.stringify({ timestamp, duration: 0, data }),
-        });
+      else {
+        if (data && !bucketReady) {
+          await aw(`/buckets/${encodeURIComponent(BUCKET)}`, {
+            method: "POST",
+            body: JSON.stringify({ client: "aw-watcher-rex", type: EVENT_TYPE, hostname: config.hostname }),
+          });
+          bucketReady = true;
+        }
+        if (data) {
+          // On a switch, carry the previous event up to now so no time falls between the two.
+          if (last && JSON.stringify(last) !== JSON.stringify(data)) await heartbeat(timestamp, last, config.pulsetime);
+          // After a skip, start a new event rather than merge across the time spent elsewhere.
+          await heartbeat(timestamp, data, last ? config.pulsetime : 0);
+        }
       }
+      last = data ?? null;
+      lastError = "";
     } catch (e) {
-      console.error(`aw-watcher-rex: ${(e as Error).message}`);
+      const msg = (e as Error).message;
+      // Log each error once while it repeats, so a stopped Rex or ActivityWatch does not fill the log.
+      if (msg !== lastError || once) console.error(`aw-watcher-rex: ${msg}`);
+      lastError = msg;
+      last = null;
+      bucketReady = false; // re-create the bucket next time, in case it was deleted
       windowBucket = null;
       if (once) process.exit(1);
     }
     if (once) return;
-    await Bun.sleep(config.poll * 1000);
+    // Hold the cadence: polling time comes out of the interval, not on top of it.
+    await Bun.sleep(Math.max(0, config.poll * 1000 - (Date.now() - started)));
   }
 }
 
