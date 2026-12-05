@@ -46,17 +46,24 @@ test("project is the git root name, else the cwd name", () => {
   expect(project("")).toBe("");
 });
 
-test("paneAgent reads Rex status records, else the foreground program", () => {
+test("paneAgent reads Rex status records, checked against the program in front", () => {
   const rec = (state: string, app = "claude-code") => ({ state, app, effective_app: app });
-  expect(paneAgent([rec("done"), rec("working")], "Shell")).toEqual({ agent: "claude-code", state: "working" });
+  expect(paneAgent([rec("done"), rec("working")], "Claude")).toEqual({ agent: "claude-code", state: "working" });
   expect(paneAgent([rec("blocked")], "Claude")).toEqual({ agent: "claude-code", state: "blocked" });
+  // The agent exited: its last report, even "working", no longer counts.
+  expect(paneAgent([rec("working")], "Shell")).toEqual({ agent: "claude-code", state: "exited" });
+  // Another agent in front than the one that left a report.
+  expect(paneAgent([rec("done")], "Codex")).toEqual({ agent: "codex", state: "running" });
   expect(paneAgent([], "Codex")).toEqual({ agent: "codex", state: "running" });
   expect(paneAgent(null, "Shell")).toBeNull();
   expect(paneAgent([{ state: "working" }], "Shell")).toBeNull();
+  expect(paneAgent([{ state: "working", effective_app: "", app: "claude-code" }], "Claude")).toEqual({ agent: "claude-code", state: "working" });
 });
 
 test("spaceState takes the busiest pane and lists every agent", () => {
   expect(spaceState([])).toBeNull();
   expect(spaceState([{ agent: "claude-code", state: "done" }, { agent: "codex", state: "working" }]))
     .toEqual({ agent: "claude-code,codex", state: "working" });
+  expect(spaceState([{ agent: "claude-code", state: "done" }, { agent: "codex", state: "running" }]))
+    .toEqual({ agent: "claude-code,codex", state: "running" });
 });

@@ -15,7 +15,7 @@ Every 5 seconds the watcher:
 
 Heartbeats with the same data merge into one event, so a long stretch in one pane is one event. When the pane, program or directory changes, the previous event is carried up to the switch, so no time falls between events. When you leave Rex, the next event starts fresh instead of merging across the time you were away. AFK time is left to aw-watcher-afk: intersect with its not-afk events in queries, as the ActivityWatch dashboard does (see below).
 
-Rex has no API that says which session the app is showing, which is why the watcher leans on aw-watcher-window.
+Rex has no API that says which session the app is showing, which is why the watcher leans on aw-watcher-window. The default ActivityWatch install runs it.
 
 ### Agent spaces
 
@@ -26,7 +26,9 @@ Each agent tab has one event for as long as nothing about it changes. The event 
 - **open time**: the sum of all its events, from when the agent appeared to when the tab closed;
 - **working time**: the sum of its `working` events.
 
-These are wall-clock times, not intersected with AFK, since agents work while you are away. Turn this off with `--no-spaces`. The default ActivityWatch install runs it.
+These are wall-clock times, not intersected with AFK, since agents work while you are away.
+
+Many tabs are open at once, which ActivityWatch heartbeats (one running event per bucket) cannot record, so the watcher keeps each tab's current stretch in memory and writes it as a finished event when the tab's state, label or directory changes, when the tab closes, when the watcher stops, and every 10 minutes while nothing changes. Recent time therefore shows up in ActivityWatch up to 10 minutes late. Only one watcher can write to a bucket at a time, so a second copy refuses to start rather than double the totals. Turn agent spaces off with `--no-spaces`.
 
 ## Requirements
 
@@ -43,10 +45,16 @@ bun aw-watcher-rex.ts --once      # print what it would send now, send nothing
 bun aw-watcher-rex.ts             # run
 ```
 
-There are no dependencies to install. `--once` prints one JSON line, either the event or the reason it would skip:
+There are no dependencies to install. `--once` prints two JSON lines: the focus event, or the reason it would skip, and then the agent tabs it sees (leave the second out with `--no-spaces`):
 
 ```json
 {"timestamp":"2026-01-05T17:02:11.410Z","bucket":"aw-watcher-rex_my-mac.local","data":{"session":"api","window":"server","program":"Claude","process":"claude.exe","cwd":"/Users/me/src/api","project":"api"}}
+{"timestamp":"2026-01-05T17:02:11.410Z","bucket":"aw-watcher-rex-spaces_my-mac.local","spaces":[{"session":"api","window":"server","window_id":"window:0198...","agent":"claude-code","state":"working","cwd":"/Users/me/src/api","project":"api"}]}
+```
+
+or, with another app in front:
+
+```json
 {"timestamp":"2026-01-05T17:02:16.120Z","skip":"frontmost app is Safari"}
 ```
 
@@ -54,7 +62,7 @@ Options:
 
 | Flag | What it does |
 | --- | --- |
-| `--once` | Poll once, print the event as JSON, send nothing |
+| `--once` | Look once, print the focus event and the agent tabs as JSON lines, send nothing |
 | `--dry-run` | Keep polling and printing, send nothing |
 | `--session LABEL\|ID` | Track that session whether or not Rex is in front (for testing); also turns off agent spaces |
 | `--no-spaces` | Do not record agent spaces |
@@ -145,8 +153,9 @@ Agent spaces: bucket `aw-watcher-rex-spaces_<hostname>`, event type `app.termina
 | --- | --- | --- |
 | `session` | `api` | Rex session label |
 | `window` | `fix login` | Tab label |
+| `window_id` | `window:0198...` | Rex's ID for the tab, which stays the same when the label changes |
 | `agent` | `claude-code` | Agents in the tab, from their status reports or their program, comma-separated |
-| `state` | `working` | `working`, `blocked`, `done` or `idle` as the agent reports it; `running` for an agent that reports nothing |
+| `state` | `working` | What the agent last reported, such as `working`, `blocked`, `idle` or `done`; `running` for an agent in front that reports nothing (such as Codex without Rex hooks, so it never counts as `working`); `exited` when the agent that reported is no longer running |
 | `cwd`, `project` | | As above, from the first agent pane |
 
 ## Queries
@@ -186,7 +195,7 @@ RETURN = {
 };
 ```
 
-Tab labels often carry what the tab is for, such as a ticket or pull request number, so grouping the results by a pattern in `window` gives time per piece of work.
+Group by `["window_id"]` instead to keep two tabs with the same label apart and to keep a renamed tab together. Tab labels often carry what the tab is for, such as a ticket or pull request number, so grouping by a pattern in `window` gives time per piece of work. Tabs open at the same time each count their own time, so a sum across tabs can exceed the time that passed.
 
 ## Tests
 
@@ -199,7 +208,8 @@ bun test
 - macOS only in practice: it needs aw-watcher-window to report Rex as the frontmost app.
 - With several Rex windows open, the session comes from the focused window's title, so it follows whichever one is in front.
 - If a title fits several sessions (labels containing ` - `, or two sessions with the same label) and the active tab labels do not settle it, that poll records nothing.
-- Agent spaces poll every tab every 30 seconds, so open and working time are accurate to about that. An agent that stops reporting status (it exited) keeps its last state until the tab closes or changes.
+- Agent spaces look at every tab every 30 seconds, so open and working time are accurate to about that, and a stretch shorter than that may not be recorded.
+- An agent only counts as `working` while it runs in front in its pane and says so. Agents that do not report status to Rex show as `running` instead.
 - Only sessions on the local Rex server are tracked. A session on a remote host (`rex -S HOST`) is not recorded.
 
 ## License
