@@ -56,7 +56,7 @@ export const PROGRAMS: [RegExp, string][] = [
 
 // More names to try (such as the script an interpreter runs) come after argv0. The table
 // is the outer loop, so an agent run by node or python is the agent, not the interpreter.
-export function classify(name?: string | null, argv0?: string | null, ...more: string[]): string {
+export function classify(name?: string | null, argv0?: string | null, ...more: (string | undefined)[]): string {
   const clean = (s?: string | null) => (s ? basename(s).toLowerCase().replace(/\.(exe|js|mjs|cjs|ts|mts|py)$/, "") : "");
   const candidates = [name, argv0, ...more].map(clean).filter(Boolean);
   for (const [re, program] of PROGRAMS) if (candidates.some((c) => re.test(c))) return program;
@@ -253,15 +253,24 @@ async function processTable(): Promise<Map<number, Proc>> {
 }
 // The script an interpreter runs (node .../codex.js, bun run x.js, python -m aider): the
 // first word after the interpreter that is not an option, an option's value or a subcommand.
-const VALUE_OPTIONS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "-W", "-X"]);
+// Options that take a separate value, and the subcommands to skip, per interpreter.
+const VALUE_OPTIONS: Record<string, string[]> = {
+  node: ["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions"],
+  bun: ["-r", "--require", "--import", "--preload", "--cwd", "-c", "--config"],
+  deno: ["-c", "--config", "--import-map"],
+  python: ["-W", "-X"],
+};
 export function scriptWord(command = "", argv0 = ""): string | undefined {
   // argv0 may hold spaces (".../Application Support/.../node"); else the first word is it.
-  const rest = argv0 && command.startsWith(argv0 + " ") ? command.slice(argv0.length) : command.replace(/^\S+/, "");
-  let sub = true;
-  const words = rest.split(/\s+/).filter(Boolean);
+  const own = argv0 && (command === argv0 || command.startsWith(argv0 + " "));
+  const exe = own ? argv0 : command.split(/\s+/)[0];
+  const kind = basename(exe).toLowerCase().replace(/^(python|nodejs).*/, (m, k) => (k === "nodejs" ? "node" : k));
+  const takesValue = VALUE_OPTIONS[kind] ?? [];
+  let sub = kind === "bun" || kind === "deno"; // bun run x.js, deno run x.ts
+  const words = command.slice(exe.length).split(/\s+/).filter(Boolean);
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
-    if (VALUE_OPTIONS.has(w)) { i++; continue; }
+    if (takesValue.includes(w)) { i++; continue; }
     if (w.startsWith("-")) continue;
     if (sub && ["run", "x", "exec"].includes(w)) { sub = false; continue; }
     return w;

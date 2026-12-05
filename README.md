@@ -21,7 +21,7 @@ Rex has no API that says which session the app is showing, which is why the watc
 
 Coding agents often work in tabs you never look at. So every 30 seconds the watcher also goes through every tab in every session on the local Rex server, focused or not, and records each tab that runs an agent to a second bucket, `aw-watcher-rex-spaces_<hostname>`. It works with any agent:
 
-- **Agents that report their status to Rex** (Claude Code does, as `working`, `blocked` on you, `idle` or `done`) are recorded with that status, whatever their name.
+- **Agents that report their status to Rex** (Claude Code does, as `working`, `blocked` on you, `idle` or `done`) are recorded with that status.
 - **Known agents that report nothing**: Codex, Gemini, OpenCode, Aider, Goose, Copilot, Amp, Cursor, Crush and Qwen, found by their process name or command line (the `AGENTS` list in the code). They count as `working` while their process and its children use CPU (at least 2.5% of one core over a pass, set with `AW_REX_BUSY_CPU`) and `idle` otherwise. A working agent streams output, runs tools and animates its spinner; an idle one waiting for you uses next to none.
 - **Any other program that reports its status to Rex** counts too, under the name it reports, while a program of that name or an interpreter (node, bun, deno, python) runs in front. With anything else in front, its last report is taken as left over and the tab is `exited`.
 

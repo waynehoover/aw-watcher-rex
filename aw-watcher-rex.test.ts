@@ -124,6 +124,11 @@ test("only an interpreter's script names the agent, not a command's arguments", 
   expect(classify("nvim", "nvim")).toBe("Vim");
   expect(scriptWord("bun run /opt/lib/codex.js", "bun")).toBe("/opt/lib/codex.js");
   expect(scriptWord("deno run -A /opt/lib/gemini.ts")).toBe("/opt/lib/gemini.ts");
+  expect(scriptWord("deno run -r --config deno.json /opt/lib/gemini.ts")).toBe("/opt/lib/gemini.ts");
+  expect(scriptWord("bun --preload /opt/claude.js server.js")).toBe("server.js");
+  expect(scriptWord("node run claude")).toBe("run");
+  expect(scriptWord("python3 -m run claude")).toBe("run");
+  expect(scriptWord("/Users/me/My Drive/bin/python3", "/Users/me/My Drive/bin/python3")).toBeUndefined();
   expect(classify("deno", "deno", "/opt/lib/gemini.ts")).toBe("Gemini");
   expect(scriptWord("node --require /opt/claude.js server.js")).toBe("server.js");
   expect(scriptWord("python3 -W ignore -m aider")).toBe("aider");
