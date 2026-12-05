@@ -23,7 +23,7 @@ Coding agents often work in tabs you never look at. So every 30 seconds the watc
 
 - **Agents that report their status to Rex** (Claude Code does, as `working`, `blocked` on you, `idle` or `done`) are recorded with that status, whatever their name.
 - **Known agents that report nothing**: Codex, Gemini, OpenCode, Aider, Goose, Copilot, Amp, Cursor, Crush and Qwen, found by their process name or command line (the `AGENTS` list in the code). They count as `working` while their process and its children use CPU (at least 2.5% of one core over a pass, set with `AW_REX_BUSY_CPU`) and `idle` otherwise. A working agent streams output, runs tools and animates its spinner; an idle one waiting for you uses next to none.
-- **Any other program that reports its status to Rex** counts too, under the name it reports.
+- **Any other program that reports its status to Rex** counts too, under the name it reports, while a program of that name or an interpreter (node, bun, deno, python) runs in front. With anything else in front, its last report is taken as left over and the tab is `exited`.
 
 A tab's state is its busiest agent pane's. The time a tab spends in each state gives two numbers per tab:
 
@@ -138,7 +138,7 @@ The `program` field comes from the foreground process name through the `PROGRAMS
 | `vim`, `nvim`, `vi` | Vim |
 | anything else | the process name |
 
-For agent spaces the watcher also reads the first words of each agent pane's command line, so an agent started by an interpreter (`node .../codex.js`, `python -m aider`) is still recognised; the agent rows win over the interpreter ones. Add a row to map another tool.
+For agent spaces, when an interpreter (node, bun, deno, python) is in front, the watcher also reads the script it runs from the command line, so an agent started by an interpreter (`node .../codex.js`, `python -m aider`) is still recognised; the agent rows win over the interpreter ones. Add a row to map another tool.
 
 ## Data
 
@@ -215,7 +215,7 @@ bun test
 - With several Rex windows open, the session comes from the focused window's title, so it follows whichever one is in front.
 - If a title fits several sessions (labels containing ` - `, or two sessions with the same label) and the active tab labels do not settle it, that poll records nothing.
 - Agent spaces look at every tab every 30 seconds, so open and working time are accurate to about that, and a stretch shorter than that may not be recorded.
-- An agent only counts as `working` while it runs in front in its pane. For agents that do not report status, working is inferred from CPU use, so a long wait on a slow model reply with no spinner may count as idle, and a new agent counts as idle for its first pass (so `--once` always shows such agents as idle). CPU use is measured over the pass before each look, so CPU-based working time can be shifted by up to one pass. An agent missing from the `AGENTS` list that reports nothing is not tracked; add it to the list.
+- An agent only counts as `working` while it runs in front in its pane. For agents that do not report status, working is inferred from CPU use, so a long wait on a slow model reply with no spinner may count as idle, and a new agent counts as idle for its first pass (so `--once` always shows such agents as idle). CPU use is measured over the pass before each look, so CPU-based working time can be shifted by up to one pass, and a tool that starts and finishes between two passes is not seen. An agent missing from the `AGENTS` list that reports nothing is not tracked; add it to the list.
 - Only sessions on the local Rex server are tracked. A session on a remote host (`rex -S HOST`) is not recorded.
 
 ## License

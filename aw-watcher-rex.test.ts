@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { advance, classify, paneAgent, project, sessionsFromTitle, spaceState } from "./aw-watcher-rex";
+import { advance, busySince, classify, paneAgent, scriptWord, project, sessionsFromTitle, spaceState } from "./aw-watcher-rex";
 
 test("classify maps process names to programs", () => {
   expect(classify("claude.exe")).toBe("Claude");
@@ -66,10 +66,13 @@ test("paneAgent reads Rex status records, checked against the program in front",
   expect(paneAgent([{ state: "working", effective_app: "", app: "claude-code" }], "Claude")).toEqual({ agent: "claude-code", state: "working" });
   // A leftover report from another agent does not hide the one in front.
   expect(paneAgent([rec("working", "codex"), rec("blocked")], "Claude")).toEqual({ agent: "claude-code", state: "blocked" });
-  // An agent outside the table that reports its own status, run by any program but a shell.
+  // An agent outside the table that reports its own status, run by an interpreter.
   expect(paneAgent([rec("working", "my-agent")], "node")).toEqual({ agent: "my-agent", state: "working" });
   expect(paneAgent([rec("working", "OpenCode")], "OpenCode")).toEqual({ agent: "OpenCode", state: "working" });
-  // "code" is not "codex": a leftover report does not count for a different program.
+  // A leftover report does not count for another program, or a shell whose name starts it.
+  expect(paneAgent([rec("working", "codex")], "code")).toEqual({ agent: "codex", state: "exited" });
+  expect(paneAgent([rec("working")], "Vim")).toEqual({ agent: "claude-code", state: "exited" });
+  expect(paneAgent([rec("working", "shell-agent")], "Shell")).toEqual({ agent: "shell-agent", state: "exited" });
   expect(paneAgent([rec("working", "codex")], "Shell")).toEqual({ agent: "codex", state: "exited" });
   expect(paneAgent([rec("working", "goose")], "")).toEqual({ agent: "goose", state: "exited" });
 });
@@ -111,4 +114,22 @@ test("advance turns looks at Rex into finished stretches", () => {
   // Rex unreadable for longer than the gap: ends at last seen.
   expect(advance(open, null, 700_000, gap)).toEqual([]);
   expect(open.size).toBe(0);
+});
+
+test("only an interpreter's script names the agent, not a command's arguments", () => {
+  expect(scriptWord("node --no-warnings /opt/lib/codex/bin/codex.js exec claude")).toBe("/opt/lib/codex/bin/codex.js");
+  expect(classify("node", "node", scriptWord("node /opt/lib/codex.js"))).toBe("Codex");
+  // Arguments are never consulted for other programs: classify gets only name and argv0.
+  expect(classify("nvim", "nvim")).toBe("Vim");
+});
+
+test("busySince counts each process's own CPU, so an exiting tool does not hide work", () => {
+  const proc = (ppid: number, cpu: number) => ({ ppid, cpu, command: "" });
+  const t0 = new Map([[100, proc(1, 10)], [101, proc(100, 20)]]);
+  expect(busySince(t0, 100, 1000, new Map())).toBe(false); // first sight: nothing to compare
+  // The compiler child exited; the agent used 3 s of CPU in 30 s (10%).
+  const t1 = new Map([[100, proc(1, 13)]]);
+  expect(busySince(t1, 100, 31000, new Map([[100, 10], [101, 20]]))).toBe(true);
+  // Idle: 0.1 s in 30 s.
+  expect(busySince(new Map([[100, proc(1, 13.1)]]), 100, 61000, new Map([[100, 13]]))).toBe(false);
 });
