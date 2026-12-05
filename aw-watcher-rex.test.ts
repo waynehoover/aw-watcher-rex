@@ -74,6 +74,7 @@ test("paneAgent reads Rex status records, checked against the program in front",
   expect(paneAgent([rec("working")], "Vim")).toEqual({ agent: "claude-code", state: "exited" });
   expect(paneAgent([rec("working", "shell-agent")], "Shell")).toEqual({ agent: "shell-agent", state: "exited" });
   expect(paneAgent([rec("working", "codex")], "Shell")).toEqual({ agent: "codex", state: "exited" });
+  expect(paneAgent([rec("working", "git-agent")], "git")).toEqual({ agent: "git-agent", state: "exited" });
   expect(paneAgent([rec("working", "goose")], "")).toEqual({ agent: "goose", state: "exited" });
 });
 
@@ -121,15 +122,23 @@ test("only an interpreter's script names the agent, not a command's arguments", 
   expect(classify("node", "node", scriptWord("node /opt/lib/codex.js"))).toBe("Codex");
   // Arguments are never consulted for other programs: classify gets only name and argv0.
   expect(classify("nvim", "nvim")).toBe("Vim");
+  expect(scriptWord("bun run /opt/lib/codex.js", "bun")).toBe("/opt/lib/codex.js");
+  expect(scriptWord("deno run -A /opt/lib/gemini.ts")).toBe("/opt/lib/gemini.ts");
+  expect(classify("deno", "deno", "/opt/lib/gemini.ts")).toBe("Gemini");
+  expect(scriptWord("node --require /opt/claude.js server.js")).toBe("server.js");
+  expect(scriptWord("python3 -W ignore -m aider")).toBe("aider");
+  expect(scriptWord("/Users/me/Library/Application Support/x/bin/node /opt/codex.js", "/Users/me/Library/Application Support/x/bin/node")).toBe("/opt/codex.js");
 });
 
 test("busySince counts each process's own CPU, so an exiting tool does not hide work", () => {
   const proc = (ppid: number, cpu: number) => ({ ppid, cpu, command: "" });
   const t0 = new Map([[100, proc(1, 10)], [101, proc(100, 20)]]);
-  expect(busySince(t0, 100, 1000, new Map())).toBe(false); // first sight: nothing to compare
+  expect(busySince(t0, 100, 1000, new Map(), 0)).toBe(false); // first sight: nothing to compare
   // The compiler child exited; the agent used 3 s of CPU in 30 s (10%).
   const t1 = new Map([[100, proc(1, 13)]]);
-  expect(busySince(t1, 100, 31000, new Map([[100, 10], [101, 20]]))).toBe(true);
+  expect(busySince(t1, 100, 31000, new Map([[100, 10], [101, 20]]), 1000)).toBe(true);
   // Idle: 0.1 s in 30 s.
-  expect(busySince(new Map([[100, proc(1, 13.1)]]), 100, 61000, new Map([[100, 13]]))).toBe(false);
+  expect(busySince(new Map([[100, proc(1, 13.1)]]), 100, 61000, new Map([[100, 13]]), 31000)).toBe(false);
+  // The rate is over the last pass, even if this agent was not sampled the pass before.
+  expect(busySince(new Map([[100, proc(1, 14.3)]]), 100, 91000, new Map([[100, 13.1]]), 61000)).toBe(true);
 });

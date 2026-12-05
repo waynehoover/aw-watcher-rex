@@ -57,7 +57,7 @@ export const PROGRAMS: [RegExp, string][] = [
 // More names to try (such as the script an interpreter runs) come after argv0. The table
 // is the outer loop, so an agent run by node or python is the agent, not the interpreter.
 export function classify(name?: string | null, argv0?: string | null, ...more: string[]): string {
-  const clean = (s?: string | null) => (s ? basename(s).toLowerCase().replace(/\.(exe|js|mjs|cjs|py)$/, "") : "");
+  const clean = (s?: string | null) => (s ? basename(s).toLowerCase().replace(/\.(exe|js|mjs|cjs|ts|mts|py)$/, "") : "");
   const candidates = [name, argv0, ...more].map(clean).filter(Boolean);
   for (const [re, program] of PROGRAMS) if (candidates.some((c) => re.test(c))) return program;
   return name ?? "";
@@ -87,7 +87,8 @@ export function paneAgent(records: any[] | null | undefined, program: string, bu
   const leftover = () => { const r = best(reported); return { agent: app(r), state: "exited" }; };
   if (!program || program === "Shell") return reported.length ? leftover() : null;
   // Reports from the agent in front count: "claude-code" for Claude, not "codex" for "code".
-  const ours = (a: string) => { const l = a.toLowerCase(); return l === prog || (l.startsWith(prog) && /^[-_. ]/.test(l.slice(prog.length))); };
+  // Only known agents take a longer name: "git-agent" is not git.
+  const ours = (a: string) => { const l = a.toLowerCase(); return l === prog || (AGENTS.has(program) && l.startsWith(prog) && /^[-_. ]/.test(l.slice(prog.length))); };
   const mine = prog ? reported.filter((r) => ours(app(r))) : [];
   if (mine.length) { const r = best(mine); return { agent: app(r), state: r.state || "unknown" }; }
   // A known agent in front that reports nothing (or left another agent's report): working while it uses CPU.
@@ -250,8 +251,22 @@ async function processTable(): Promise<Map<number, Proc>> {
   }
   return table;
 }
-// The script an interpreter runs (node .../codex.js): its first word that is not an option.
-export const scriptWord = (command = "") => command.split(/\s+/).filter((w) => w && !w.startsWith("-"))[1];
+// The script an interpreter runs (node .../codex.js, bun run x.js, python -m aider): the
+// first word after the interpreter that is not an option, an option's value or a subcommand.
+const VALUE_OPTIONS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "-W", "-X"]);
+export function scriptWord(command = "", argv0 = ""): string | undefined {
+  // argv0 may hold spaces (".../Application Support/.../node"); else the first word is it.
+  const rest = argv0 && command.startsWith(argv0 + " ") ? command.slice(argv0.length) : command.replace(/^\S+/, "");
+  let sub = true;
+  const words = rest.split(/\s+/).filter(Boolean);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (VALUE_OPTIONS.has(w)) { i++; continue; }
+    if (w.startsWith("-")) continue;
+    if (sub && ["run", "x", "exec"].includes(w)) { sub = false; continue; }
+    return w;
+  }
+}
 // A process and all its descendants (an agent's tools, or the native binary a launcher starts).
 function tree(table: Map<number, Proc>, pid: number): number[] {
   const kids = new Map<number, number[]>();
@@ -260,22 +275,19 @@ function tree(table: Map<number, Proc>, pid: number): number[] {
   for (const stack = [pid]; stack.length;) { const p = stack.pop()!; all.push(p); stack.push(...(kids.get(p) ?? [])); }
   return all;
 }
-// CPU of every process at the previous pass, and when each agent was last sampled.
-// Each process counts what it used since then (all of it if new), so a tool that exits
-// does not take the CPU it used out of the agent's total. Tools that start and end
-// between two passes are not seen.
+// CPU of every process at the previous pass, and when that was. Each process counts
+// what it used since then (all of it if new), so a tool that exits does not take the CPU
+// it used out of the agent's total. Tools that start and end between two passes are not seen.
 let cpuBefore = new Map<number, number>();
-const agentSeen = new Map<number, number>();
-export function busySince(table: Map<number, Proc>, pid: number, now: number, before = cpuBefore): boolean {
-  const prevAt = agentSeen.get(pid);
-  agentSeen.set(pid, now);
-  if (!prevAt || now <= prevAt) return false;
+let cpuBeforeAt = 0;
+export function busySince(table: Map<number, Proc>, pid: number, now: number, before = cpuBefore, beforeAt = cpuBeforeAt): boolean {
+  if (!before.has(pid) || now <= beforeAt) return false; // first sight of the agent
   let used = 0;
   for (const p of tree(table, pid)) {
     const cpu = table.get(p)?.cpu ?? 0, was = before.get(p);
     used += was === undefined ? cpu : Math.max(0, cpu - was);
   }
-  return (used * 1000) / (now - prevAt) * 100 >= busyCpu;
+  return (used * 1000) / (now - beforeAt) * 100 >= busyCpu;
 }
 
 // Every tab on the local Rex server that runs an agent, focused or not. unsure holds
@@ -314,13 +326,12 @@ export async function spaces(): Promise<{ current: Map<string, { data: Space; se
   }));
   const table = await processTable();
   const now = Date.now();
-  for (const pid of agentSeen.keys()) if (!table.has(pid)) agentSeen.delete(pid);
   for (const { s, w, panes } of tabs) {
     const agentPanes = panes
       .map((p) => {
         const pid = p.fg?.pid;
         const interp = [p.fg?.name, p.fg?.argv0].some((n) => n && INTERPRETERS.test(basename(n).toLowerCase()));
-        const script = interp ? scriptWord(table.get(pid)?.command) : undefined;
+        const script = interp ? scriptWord(table.get(pid)?.command, p.fg?.argv0) : undefined;
         const program = classify(p.fg?.name, p.fg?.argv0, ...(script ? [script] : []));
         const a = paneAgent(p.records, program, AGENTS.has(program) && pid ? busySince(table, pid, now) : false);
         return a && { ...a, cwd: p.cwd };
@@ -335,6 +346,7 @@ export async function spaces(): Promise<{ current: Map<string, { data: Space; se
     });
   }
   cpuBefore = new Map([...table].map(([p, { cpu }]) => [p, cpu]));
+  cpuBeforeAt = now;
   return { current, unsure };
 }
 

@@ -138,7 +138,7 @@ The `program` field comes from the foreground process name through the `PROGRAMS
 | `vim`, `nvim`, `vi` | Vim |
 | anything else | the process name |
 
-For agent spaces, when an interpreter (node, bun, deno, python) is in front, the watcher also reads the script it runs from the command line, so an agent started by an interpreter (`node .../codex.js`, `python -m aider`) is still recognised; the agent rows win over the interpreter ones. Add a row to map another tool.
+For agent spaces, when an interpreter (node, bun, deno, python) is in front, the watcher also reads the script it runs from the command line (skipping options and `run`/`x`/`exec`), so an agent started by an interpreter (`node .../codex.js`, `python -m aider`) is still recognised; the agent rows win over the interpreter ones. Add a row to map another tool.
 
 ## Data
 
