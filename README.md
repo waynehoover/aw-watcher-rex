@@ -36,7 +36,7 @@ Many tabs are open at once, which ActivityWatch heartbeats (one running event pe
 
 ### Phone time with Collie
 
-If you drive Rex from a phone with [Collie](https://colliepwa.dev), the watcher also records which tab the phone has open, to `aw-watcher-rex-remote_<hostname>`. While Collie shows a pane, it stamps that pane in its activity file (`~/.local/state/collie/activity.json`) every few seconds; the watcher turns each stamp into a heartbeat, so the time between stamps of one tab, less than 20 seconds apart, counts. When the phone locks or leaves the pane, the stamps stop and so does the time. This needs no setup: it turns on when that file exists, and `--no-collie` turns it off. The Mac's AFK watcher sees phone time as away, so this bucket is not intersected with AFK.
+If you drive Rex from a phone with [Collie](https://colliepwa.dev), the watcher also records which tab the phone has open, to `aw-watcher-rex-remote_<hostname>`. While Collie shows a pane, it stamps that pane in its activity file (`~/.local/state/collie/activity.json`) every few seconds; the watcher turns each stamp into a heartbeat, so the time between stamps of one tab, less than 20 seconds apart, counts. When the phone locks or leaves the pane, the stamps stop and so does the time. This needs no setup: it starts recording when that file appears, and `--no-collie` turns it off. One phone at a time: with two clients on different panes, the pane already being recorded keeps counting while it stays open. The Mac's AFK watcher sees phone time as away, so this bucket is not intersected with AFK.
 
 ## Requirements
 
@@ -53,7 +53,7 @@ bun aw-watcher-rex.ts --once      # print what it would send now, send nothing
 bun aw-watcher-rex.ts             # run
 ```
 
-There are no dependencies to install. `--once` prints two JSON lines: the focus event, or the reason it would skip, and then the agent tabs it sees (leave the second out with `--no-spaces`):
+There are no dependencies to install. `--once` prints a JSON line for the focus event, or the reason it would skip, then one for the agent tabs it sees (left out with `--no-spaces`), and, when Collie is installed, one for the tab a phone has open (left out with `--no-collie`):
 
 ```json
 {"timestamp":"2026-01-05T17:02:11.410Z","bucket":"aw-watcher-rex_my-mac.local","data":{"session":"api","window":"server","program":"Claude","process":"claude.exe","cwd":"/Users/me/src/api","project":"api"}}

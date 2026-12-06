@@ -516,12 +516,15 @@ type Remote = { session: string; window: string; window_id: string; project: str
 
 // The Rex pane a phone has open, and when it last said so; null if none is fresh.
 // Exported for the tests.
-export function viewedPane(activity: any, now: number, freshMs: number): { block: string; at: number } | null {
+// The pane already being recorded wins while it stays fresh, so two clients on different
+// panes do not split each other's time into fragments (the first one keeps counting).
+export function viewedPane(activity: any, now: number, freshMs: number, keep?: string): { block: string; at: number } | null {
   let best: { block: string; at: number } | null = null;
   for (const panes of Object.values(activity ?? {})) {
     for (const [block, v] of Object.entries((panes ?? {}) as Record<string, any>)) {
       const at = Number(v?.seenAt);
       if (!block.startsWith("block:") || !Number.isFinite(at) || now - at > freshMs || at > now + 5000) continue;
+      if (block === keep) return { block, at };
       if (!best || at > best.at) best = { block, at };
     }
   }
@@ -532,6 +535,7 @@ export function viewedPane(activity: any, now: number, freshMs: number): { block
 // again when a pane is missing (at most every 10 s) or the labels are a minute old.
 let paneIndex = new Map<string, { sessionId: string; session: string; window: string; window_id: string }>();
 let indexedAt = 0;
+const lastCwd = new Map<string, string>();
 async function locate(block: string): Promise<Remote | null> {
   const age = Date.now() - indexedAt;
   if ((!paneIndex.has(block) && age > 10_000) || age > 60_000) {
@@ -539,6 +543,8 @@ async function locate(block: string): Promise<Remote | null> {
     const index = new Map<string, { sessionId: string; session: string; window: string; window_id: string }>();
     await Promise.all(sessions.map(async (s) => {
       const view = await rex("api", "call", "session.view", JSON.stringify({ session_id: s.session_id })).catch(() => null);
+      // Rex could not show it this time: keep what was known about its panes.
+      if (!view) for (const [b, where] of paneIndex) if (where.sessionId === s.session_id) index.set(b, where);
       for (const w of view?.windows ?? []) for (const l of w.layers ?? []) for (const b of l.blocks ?? []) {
         index.set(b.block_id, { sessionId: s.session_id, session: s.label, window: w.label ?? "", window_id: w.window_id });
       }
@@ -549,7 +555,9 @@ async function locate(block: string): Promise<Remote | null> {
   const where = paneIndex.get(block);
   if (!where) return null; // a pane of another multiplexer, or one closed since
   const proc = await rex("api", "call", "block.method", JSON.stringify({ session_id: where.sessionId, block_id: block, method: "process" })).catch(() => null);
-  const cwd = (proc?.foreground ?? proc?.child)?.cwd ?? "";
+  // A failed call keeps the last directory known, so one slow reply does not split the stretch.
+  const cwd = (proc?.foreground ?? proc?.child)?.cwd ?? lastCwd.get(block) ?? "";
+  lastCwd.set(block, cwd);
   return { session: where.session, window: where.window, window_id: where.window_id, project: project(cwd), cwd, client: "collie" };
 }
 
@@ -561,13 +569,20 @@ async function remoteLoop(dry: boolean, note: (msg: string) => void) {
   const path = `/buckets/${encodeURIComponent(REMOTE_BUCKET)}`;
   let ready = false;
   let lastAt = 0;
+  let lastBlock: string | undefined;
+  // Four looks per freshness window, whatever AW_REX_POLL is, so stamps of one tab
+  // always land close enough together to join up.
+  const every = Math.max(1, collieFresh / 4) * 1000;
   while (true) {
     const started = Date.now();
     try {
-      const seen = viewedPane(await readCollie(), started, collieFresh * 1000);
+      const seen = viewedPane(await readCollie(), started, collieFresh * 1000, lastBlock);
       if (seen && seen.at > lastAt) {
         const data = await locate(seen.block);
+        // Not found yet (the index is refreshed at most every 10 s): try the stamp again next time.
         if (data) {
+          lastAt = seen.at;
+          lastBlock = seen.block;
           const timestamp = new Date(seen.at).toISOString();
           if (dry) console.log(JSON.stringify({ timestamp, bucket: REMOTE_BUCKET, data }));
           else {
@@ -578,14 +593,13 @@ async function remoteLoop(dry: boolean, note: (msg: string) => void) {
             await aw(`${path}/heartbeat?pulsetime=${collieFresh}`, { method: "POST", body: JSON.stringify({ timestamp, duration: 0, data }) });
           }
         }
-        lastAt = seen.at;
       }
       note("");
     } catch (err) {
       note(`phone: ${(err as Error).message}`);
       ready = false;
     }
-    await Bun.sleep(Math.max(0, config.poll * 1000 - (Date.now() - started)));
+    await Bun.sleep(Math.max(0, every - (Date.now() - started)));
   }
 }
 
@@ -615,8 +629,8 @@ async function main() {
     process.exit(2);
   }
   const withSpaces = !args.includes("--no-spaces") && !forceSession;
-  // Only when Collie is installed (its activity file exists).
-  const withCollie = !args.includes("--no-collie") && !forceSession && existsSync(COLLIE_ACTIVITY);
+  // Collie's file may appear after the watcher starts; until then each look finds nothing.
+  const withCollie = !args.includes("--no-collie") && !forceSession;
 
   if (once) {
     // Focus line first, then spaces; exit 1 if either failed.
@@ -632,7 +646,7 @@ async function main() {
         console.log(JSON.stringify({ timestamp, bucket: SPACES_BUCKET, spaces: [...current.values()].map((c) => c.data) }));
       } catch (e) { console.error(`aw-watcher-rex: spaces: ${(e as Error).message}`); ok = false; }
     }
-    if (withCollie) {
+    if (withCollie && existsSync(COLLIE_ACTIVITY)) {
       try {
         const seen = viewedPane(await readCollie(), Date.now(), collieFresh * 1000);
         const data = seen && (await locate(seen.block));
@@ -642,13 +656,14 @@ async function main() {
     process.exit(ok ? 0 : 1);
   }
 
-  const release = !dry && (withSpaces || withCollie) ? takeLock() : () => {};
+  // Only spaces need one writer: two watchers send the phone's same stamps, which merge.
+  const release = !dry && withSpaces ? takeLock() : () => {};
   if (!release) {
     console.error(`aw-watcher-rex: 127.0.0.1:${LOCK_PORT}, the lock for ${SPACES_BUCKET}, is taken (another aw-watcher-rex, or set AW_REX_SPACES_BUCKET); stop it first, or use --dry-run`);
     process.exit(1);
   }
   if (!dry) console.error(`aw-watcher-rex: sending to ${BUCKET} every ${config.poll}s` +
-    (withSpaces ? ` and ${SPACES_BUCKET} every ${spacesPoll}s` : "") + (withCollie ? `, phone tabs from Collie to ${REMOTE_BUCKET}` : ""));
+    (withSpaces ? ` and ${SPACES_BUCKET} every ${spacesPoll}s` : "") + (withCollie ? `, and phone tabs from Collie (${COLLIE_ACTIVITY}) to ${REMOTE_BUCKET}` : ""));
   // Log each error or unusual skip once while it repeats, so a stopped Rex or
   // ActivityWatch, or a window watcher without titles, shows up without filling the log.
   const noter = () => {
