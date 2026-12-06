@@ -516,15 +516,16 @@ type Remote = { session: string; window: string; window_id: string; project: str
 
 // The Rex pane a phone has open, and when it last said so; null if none is fresh.
 // Exported for the tests.
-// The pane already being recorded wins while it stays fresh, so two clients on different
-// panes do not split each other's time into fragments (the first one keeps counting).
-export function viewedPane(activity: any, now: number, freshMs: number, keep?: string): { block: string; at: number } | null {
+// The pane already being recorded wins while it is still being stamped (its stamp moved
+// on since keepAt), so two clients on different panes do not split each other's time into
+// fragments. A pane that stopped being stamped (the phone moved on) does not.
+export function viewedPane(activity: any, now: number, freshMs: number, keep?: string, keepAt = Infinity): { block: string; at: number } | null {
   let best: { block: string; at: number } | null = null;
   for (const panes of Object.values(activity ?? {})) {
     for (const [block, v] of Object.entries((panes ?? {}) as Record<string, any>)) {
       const at = Number(v?.seenAt);
       if (!block.startsWith("block:") || !Number.isFinite(at) || now - at > freshMs || at > now + 5000) continue;
-      if (block === keep) return { block, at };
+      if (block === keep && at > keepAt) return { block, at };
       if (!best || at > best.at) best = { block, at };
     }
   }
@@ -576,13 +577,11 @@ async function remoteLoop(dry: boolean, note: (msg: string) => void) {
   while (true) {
     const started = Date.now();
     try {
-      const seen = viewedPane(await readCollie(), started, collieFresh * 1000, lastBlock);
+      const seen = viewedPane(await readCollie(), started, collieFresh * 1000, lastBlock, lastAt);
       if (seen && seen.at > lastAt) {
         const data = await locate(seen.block);
         // Not found yet (the index is refreshed at most every 10 s): try the stamp again next time.
         if (data) {
-          lastAt = seen.at;
-          lastBlock = seen.block;
           const timestamp = new Date(seen.at).toISOString();
           if (dry) console.log(JSON.stringify({ timestamp, bucket: REMOTE_BUCKET, data }));
           else {
@@ -592,6 +591,9 @@ async function remoteLoop(dry: boolean, note: (msg: string) => void) {
             }
             await aw(`${path}/heartbeat?pulsetime=${collieFresh}`, { method: "POST", body: JSON.stringify({ timestamp, duration: 0, data }) });
           }
+          // Only once sent, so a failed write is tried again while the stamp is fresh.
+          lastAt = seen.at;
+          lastBlock = seen.block;
         }
       }
       note("");

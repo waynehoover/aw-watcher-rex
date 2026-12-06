@@ -159,7 +159,9 @@ test("viewedPane picks the Rex pane a phone stamped most recently, while fresh",
   expect(viewedPane(activity, now + 30_000, 20_000)).toBeNull(); // the phone closed or locked
   expect(viewedPane(null, now, 20_000)).toBeNull();
   expect(viewedPane({ default: { "block:c": { seenAt: "soon" } } }, now, 20_000)).toBeNull();
-  // The pane being recorded keeps winning while fresh, even if another is newer.
+  // The pane being recorded keeps winning while it is still stamped, even if another is newer.
   activity.default["block:a"].seenAt = now - 10_000;
-  expect(viewedPane(activity, now, 20_000, "block:a")).toEqual({ block: "block:a", at: now - 10_000 });
+  expect(viewedPane(activity, now, 20_000, "block:a", now - 15_000)).toEqual({ block: "block:a", at: now - 10_000 });
+  // Not stamped since it was recorded: the phone moved on, so the newest pane wins.
+  expect(viewedPane(activity, now, 20_000, "block:a", now - 10_000)).toEqual({ block: "block:b", at: now - 4000 });
 });
