@@ -503,17 +503,104 @@ async function spacesLoop(dry: boolean, note: (msg: string) => void, noteWrite: 
   }
 }
 
+// ---------- Phone time, through Collie ----------
+// Collie (https://colliepwa.dev) serves Rex panes to a phone. While the phone shows a
+// pane, Collie stamps that pane's seenAt in its activity file every few seconds, so
+// the freshest stamp is the pane the phone has open. Each stamp becomes a heartbeat
+// at that time; stamps of one tab less than AW_REX_COLLIE_FRESH apart join up.
+const COLLIE_ACTIVITY = env.AW_REX_COLLIE ?? join(homedir(), ".local/state/collie/activity.json");
+const REMOTE_BUCKET = env.AW_REX_REMOTE_BUCKET ?? `aw-watcher-rex-remote_${config.hostname}`;
+const REMOTE_TYPE = "app.terminal.remote";
+const collieFresh = seconds("AW_REX_COLLIE_FRESH", 20);
+type Remote = { session: string; window: string; window_id: string; project: string; cwd: string; client: string };
+
+// The Rex pane a phone has open, and when it last said so; null if none is fresh.
+// Exported for the tests.
+export function viewedPane(activity: any, now: number, freshMs: number): { block: string; at: number } | null {
+  let best: { block: string; at: number } | null = null;
+  for (const panes of Object.values(activity ?? {})) {
+    for (const [block, v] of Object.entries((panes ?? {}) as Record<string, any>)) {
+      const at = Number(v?.seenAt);
+      if (!block.startsWith("block:") || !Number.isFinite(at) || now - at > freshMs || at > now + 5000) continue;
+      if (!best || at > best.at) best = { block, at };
+    }
+  }
+  return best;
+}
+
+// Which session and tab hold each pane, from one look at every session. Looked at
+// again when a pane is missing (at most every 10 s) or the labels are a minute old.
+let paneIndex = new Map<string, { sessionId: string; session: string; window: string; window_id: string }>();
+let indexedAt = 0;
+async function locate(block: string): Promise<Remote | null> {
+  const age = Date.now() - indexedAt;
+  if ((!paneIndex.has(block) && age > 10_000) || age > 60_000) {
+    const { sessions } = (await rex("session", "list", "--json")) as { sessions: Session[] };
+    const index = new Map<string, { sessionId: string; session: string; window: string; window_id: string }>();
+    await Promise.all(sessions.map(async (s) => {
+      const view = await rex("api", "call", "session.view", JSON.stringify({ session_id: s.session_id })).catch(() => null);
+      for (const w of view?.windows ?? []) for (const l of w.layers ?? []) for (const b of l.blocks ?? []) {
+        index.set(b.block_id, { sessionId: s.session_id, session: s.label, window: w.label ?? "", window_id: w.window_id });
+      }
+    }));
+    paneIndex = index;
+    indexedAt = Date.now();
+  }
+  const where = paneIndex.get(block);
+  if (!where) return null; // a pane of another multiplexer, or one closed since
+  const proc = await rex("api", "call", "block.method", JSON.stringify({ session_id: where.sessionId, block_id: block, method: "process" })).catch(() => null);
+  const cwd = (proc?.foreground ?? proc?.child)?.cwd ?? "";
+  return { session: where.session, window: where.window, window_id: where.window_id, project: project(cwd), cwd, client: "collie" };
+}
+
+async function readCollie(): Promise<any> {
+  try { return JSON.parse(await Bun.file(COLLIE_ACTIVITY).text()); } catch { return null; } // missing, or caught mid-write
+}
+
+async function remoteLoop(dry: boolean, note: (msg: string) => void) {
+  const path = `/buckets/${encodeURIComponent(REMOTE_BUCKET)}`;
+  let ready = false;
+  let lastAt = 0;
+  while (true) {
+    const started = Date.now();
+    try {
+      const seen = viewedPane(await readCollie(), started, collieFresh * 1000);
+      if (seen && seen.at > lastAt) {
+        const data = await locate(seen.block);
+        if (data) {
+          const timestamp = new Date(seen.at).toISOString();
+          if (dry) console.log(JSON.stringify({ timestamp, bucket: REMOTE_BUCKET, data }));
+          else {
+            if (!ready) {
+              await aw(path, { method: "POST", body: JSON.stringify({ client: "aw-watcher-rex", type: REMOTE_TYPE, hostname: config.hostname }) });
+              ready = true;
+            }
+            await aw(`${path}/heartbeat?pulsetime=${collieFresh}`, { method: "POST", body: JSON.stringify({ timestamp, duration: 0, data }) });
+          }
+        }
+        lastAt = seen.at;
+      }
+      note("");
+    } catch (err) {
+      note(`phone: ${(err as Error).message}`);
+      ready = false;
+    }
+    await Bun.sleep(Math.max(0, config.poll * 1000 - (Date.now() - started)));
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes("-h") || args.includes("--help")) {
-    console.log("usage: aw-watcher-rex [--once] [--dry-run] [--no-spaces] [--session LABEL|ID]\n" +
+    console.log("usage: aw-watcher-rex [--once] [--dry-run] [--no-spaces] [--no-collie] [--session LABEL|ID]\n" +
       "  --once         look once, print the focus event and the agent spaces as JSON lines, send nothing\n" +
       "  --dry-run      keep polling and printing, send nothing\n" +
       "  --no-spaces    do not record agent spaces (open and working time of every agent tab)\n" +
+      "  --no-collie    do not record the tab a phone has open in Collie\n" +
       "  --session S    track session S whether or not Rex is in front (for testing); turns off agent spaces");
     return;
   }
-  const known = new Set(["--once", "--dry-run", "--session", "--no-spaces", "-h", "--help"]);
+  const known = new Set(["--once", "--dry-run", "--session", "--no-spaces", "--no-collie", "-h", "--help"]);
   const unknown = args.filter((a, j) => a.startsWith("-") && !known.has(a) && args[j - 1] !== "--session");
   if (unknown.length) {
     console.error(`aw-watcher-rex: unknown option ${unknown.join(" ")} (see --help)`);
@@ -528,6 +615,8 @@ async function main() {
     process.exit(2);
   }
   const withSpaces = !args.includes("--no-spaces") && !forceSession;
+  // Only when Collie is installed (its activity file exists).
+  const withCollie = !args.includes("--no-collie") && !forceSession && existsSync(COLLIE_ACTIVITY);
 
   if (once) {
     // Focus line first, then spaces; exit 1 if either failed.
@@ -543,16 +632,23 @@ async function main() {
         console.log(JSON.stringify({ timestamp, bucket: SPACES_BUCKET, spaces: [...current.values()].map((c) => c.data) }));
       } catch (e) { console.error(`aw-watcher-rex: spaces: ${(e as Error).message}`); ok = false; }
     }
+    if (withCollie) {
+      try {
+        const seen = viewedPane(await readCollie(), Date.now(), collieFresh * 1000);
+        const data = seen && (await locate(seen.block));
+        console.log(JSON.stringify(data ? { timestamp: new Date(seen!.at).toISOString(), bucket: REMOTE_BUCKET, data } : { timestamp, bucket: REMOTE_BUCKET, skip: "no pane open on a phone" }));
+      } catch (e) { console.error(`aw-watcher-rex: phone: ${(e as Error).message}`); ok = false; }
+    }
     process.exit(ok ? 0 : 1);
   }
 
-  const release = !dry && withSpaces ? takeLock() : () => {};
+  const release = !dry && (withSpaces || withCollie) ? takeLock() : () => {};
   if (!release) {
     console.error(`aw-watcher-rex: 127.0.0.1:${LOCK_PORT}, the lock for ${SPACES_BUCKET}, is taken (another aw-watcher-rex, or set AW_REX_SPACES_BUCKET); stop it first, or use --dry-run`);
     process.exit(1);
   }
   if (!dry) console.error(`aw-watcher-rex: sending to ${BUCKET} every ${config.poll}s` +
-    (withSpaces ? ` and ${SPACES_BUCKET} every ${spacesPoll}s` : ""));
+    (withSpaces ? ` and ${SPACES_BUCKET} every ${spacesPoll}s` : "") + (withCollie ? `, phone tabs from Collie to ${REMOTE_BUCKET}` : ""));
   // Log each error or unusual skip once while it repeats, so a stopped Rex or
   // ActivityWatch, or a window watcher without titles, shows up without filling the log.
   const noter = () => {
@@ -563,6 +659,7 @@ async function main() {
     };
   };
   if (withSpaces) void spacesLoop(dry, noter(), noter(), release);
+  if (withCollie) void remoteLoop(dry, noter());
 
   const heartbeat = (timestamp: string, data: Activity, pulsetime: number) =>
     aw(`/buckets/${encodeURIComponent(BUCKET)}/heartbeat?pulsetime=${pulsetime}`, {

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { advance, busySince, classify, paneAgent, scriptWord, project, sessionsFromTitle, spaceState } from "./aw-watcher-rex";
+import { advance, busySince, viewedPane, classify, paneAgent, scriptWord, project, sessionsFromTitle, spaceState } from "./aw-watcher-rex";
 
 test("classify maps process names to programs", () => {
   expect(classify("claude.exe")).toBe("Claude");
@@ -146,4 +146,17 @@ test("busySince counts each process's own CPU, so an exiting tool does not hide 
   expect(busySince(new Map([[100, proc(1, 13.1)]]), 100, 61000, new Map([[100, 13]]), 31000)).toBe(false);
   // The rate is over the last pass, even if this agent was not sampled the pass before.
   expect(busySince(new Map([[100, proc(1, 14.3)]]), 100, 91000, new Map([[100, 13.1]]), 61000)).toBe(true);
+});
+
+test("viewedPane picks the Rex pane a phone stamped most recently, while fresh", () => {
+  const now = 1_000_000;
+  const activity = { default: {
+    "block:a": { activeAt: now - 1000, seenAt: now - 30_000 },
+    "block:b": { activeAt: now - 90_000, seenAt: now - 4000 },
+    "w1:p1": { seenAt: now - 1000 }, // another multiplexer's pane
+  } };
+  expect(viewedPane(activity, now, 20_000)).toEqual({ block: "block:b", at: now - 4000 });
+  expect(viewedPane(activity, now + 30_000, 20_000)).toBeNull(); // the phone closed or locked
+  expect(viewedPane(null, now, 20_000)).toBeNull();
+  expect(viewedPane({ default: { "block:c": { seenAt: "soon" } } }, now, 20_000)).toBeNull();
 });

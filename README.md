@@ -34,6 +34,10 @@ These are wall-clock times, not intersected with AFK, since agents work while yo
 
 Many tabs are open at once, which ActivityWatch heartbeats (one running event per bucket) cannot record, so the watcher keeps each tab's current stretch in memory and writes it as a finished event when the tab's state, label or directory changes, when the tab closes, when the watcher stops (SIGTERM, SIGINT or SIGHUP), and every 10 minutes while nothing changes. So an unchanged tab open for 25 minutes is three events: 10, 10 and 5 minutes. Recent time shows up in ActivityWatch up to 10 minutes late, and a crash loses up to that much. Writes that fail are kept and retried, so an ActivityWatch outage delays them without losing time. Only one watcher can write to a bucket at a time (it holds a localhost port derived from the bucket name), so a second copy refuses to start rather than double the totals. Turn agent spaces off with `--no-spaces`.
 
+### Phone time with Collie
+
+If you drive Rex from a phone with [Collie](https://colliepwa.dev), the watcher also records which tab the phone has open, to `aw-watcher-rex-remote_<hostname>`. While Collie shows a pane, it stamps that pane in its activity file (`~/.local/state/collie/activity.json`) every few seconds; the watcher turns each stamp into a heartbeat, so the time between stamps of one tab, less than 20 seconds apart, counts. When the phone locks or leaves the pane, the stamps stop and so does the time. This needs no setup: it turns on when that file exists, and `--no-collie` turns it off. The Mac's AFK watcher sees phone time as away, so this bucket is not intersected with AFK.
+
 ## Requirements
 
 - macOS with ActivityWatch running, including aw-watcher-window (the default) with the Accessibility permission it asks for, since window titles need it
@@ -122,6 +126,9 @@ All optional, through environment variables:
 | `AW_REX_SPACES_POLL` | `30` | Seconds between passes over all agent tabs |
 | `AW_REX_BUSY_CPU` | `2.5` | Percent of one core over a pass at which an agent that reports nothing counts as working |
 | `AW_REX_SPACES_BUCKET` | `aw-watcher-rex-spaces_<hostname>` | Bucket for agent spaces |
+| `AW_REX_COLLIE` | `~/.local/state/collie/activity.json` | Collie's activity file |
+| `AW_REX_COLLIE_FRESH` | `20` | Seconds a phone's stamp on a pane counts for; stamps closer than this join up |
+| `AW_REX_REMOTE_BUCKET` | `aw-watcher-rex-remote_<hostname>` | Bucket for the tab a phone has open |
 | `REX_BIN` | `rex` | The Rex CLI |
 
 ### Programs
@@ -163,6 +170,8 @@ Agent spaces: bucket `aw-watcher-rex-spaces_<hostname>`, event type `app.termina
 | `agent` | `claude-code` | Agents in the tab, from their status reports or their program, comma-separated |
 | `state` | `working` | What the agent reported, such as `working`, `blocked`, `idle` or `done`; for an agent that reports nothing, `working` or `idle` from its CPU use; `exited` when the agent that reported is no longer running |
 | `cwd`, `project` | | As above, from the first agent pane |
+
+Phone time: bucket `aw-watcher-rex-remote_<hostname>`, event type `app.terminal.remote`. Each event's `data` has `session`, `window`, `window_id`, `cwd` and `project` as above, for the pane the phone has open, and `client` (`collie`).
 
 ## Queries
 
